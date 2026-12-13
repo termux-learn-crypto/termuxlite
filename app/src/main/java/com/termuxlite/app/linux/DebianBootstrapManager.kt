@@ -251,13 +251,13 @@ class DebianBootstrapManager(private val envManager: LinuxEnvironmentManager) {
     }
 
     fun resolveSafeTarget(rootDir: File, entryName: String): File {
-        val cleanName = entryName.removePrefix("./")
-        val target = File(rootDir, cleanName).canonicalFile
-        val rootCanonical = rootDir.canonicalFile
-        if (!target.path.startsWith(rootCanonical.path + File.separator) && target != rootCanonical) {
+        val cleanName = entryName.removePrefix("./").trimStart('/')
+        val rootPath = rootDir.toPath().toAbsolutePath().normalize()
+        val targetPath = rootPath.resolve(cleanName).normalize()
+        if (!targetPath.startsWith(rootPath)) {
             throw SecurityException("Blocked Zip-Slip path traversal entry: $entryName")
         }
-        return target
+        return targetPath.toFile()
     }
 
     private fun extractTarXzSafely(archiveFile: File, destDir: File) {
@@ -286,6 +286,10 @@ class DebianBootstrapManager(private val envManager: LinuxEnvironmentManager) {
                                 }
                             } else if (entry.isFile) {
                                 target.parentFile?.mkdirs()
+                                try {
+                                    Files.deleteIfExists(target.toPath())
+                                } catch (_: Exception) {
+                                }
                                 FileOutputStream(target).use { fos ->
                                     while (true) {
                                         val n = tais.read(buf)
