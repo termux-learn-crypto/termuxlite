@@ -11,3 +11,17 @@
 *.apk
 *.ap_
 *.aab
+
+# Signing material and secrets — never commit these
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+/env.properties
+*.env
+.secret
+secrets.properties
+/keystore.properties
+/signing.properties
