@@ -1,0 +1,202 @@
+package com.termuxlite.app.terminal
+
+import com.termuxlite.app.linux.LinuxEnvironmentManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class TerminalSession(
+    val id: String,
+    initialTitle: String,
+    private val envManager: LinuxEnvironmentManager
+) {
+    private val _title = MutableStateFlow(initialTitle)
+    val title: StateFlow<String> = _title.asStateFlow()
+
+    private val _isRunning = MutableStateFlow(false)
+    val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+    private val _renderRevision = MutableStateFlow(0L)
+    val renderRevision: StateFlow<Long> = _renderRevision.asStateFlow()
+
+    private val _isLinuxProot = MutableStateFlow(false)
+    val isLinuxProot: StateFlow<Boolean> = _isLinuxProot.asStateFlow()
+
+    val emulator = Vt100Emulator(
+        onTitleChanged = { newTitle ->
+            if (newTitle.isNotBlank()) {
+                _title.value = newTitle.take(28)
+            }
+        }
+    )
+
+    private val masterFd = AtomicInteger(-1)
+    private val childPid = AtomicInteger(-1)
+    private val closed = AtomicBoolean(false)
+
+    private var readerJob: Job? = null
+    private var writerJob: Job? = null
+    private val writeChannel = Channel<ByteArray>(capacity = Channel.UNLIMITED)
+
+    fun rename(newTitle: String) {
+        if (newTitle.isNotBlank()) {
+            _title.value = newTitle.trim().take(28)
+        }
+    }
+
+    fun start(scope: CoroutineScope, rows: Int = 28, cols: Int = 80) {
+        if (_isRunning.value || closed.get()) return
+
+        val spec = envManager.buildShellLaunchSpec()
+        _isLinuxProot.value = spec.isLinuxProot
+
+        val pair = PtyBridge.createSubprocess(
+            spec.execPath,
+            spec.args,
+            spec.cwd,
+            spec.env,
+            rows,
+            cols
+        )
+
+        if (pair == null || pair.size < 2) {
+            synchronized(emulator) {
+                emulator.processText("\u001B[31mFailed to start PTY subprocess (${spec.execPath}).\u001B[0m\r\n")
+            }
+            _renderRevision.value++
+            return
+        }
+
+        masterFd.set(pair[0])
+        childPid.set(pair[1])
+        _isRunning.value = true
+
+        synchronized(emulator) {
+            val modeLabel = if (spec.isLinuxProot) "Debian ARM64 (PRoot)" else "Android Shell Fallback (PRoot/Bootstrap pending)"
+            emulator.processText("\u001B[1;36mTermuxLite\u001B[0m — $modeLabel\r\n")
+        }
+        _renderRevision.value++
+
+        // Non-blocking background writer coroutine
+        writerJob = scope.launch(Dispatchers.IO) {
+            for (payload in writeChannel) {
+                val fd = masterFd.get()
+                if (fd < 0 || !isActive) break
+                PtyBridge.writeToFd(fd, payload)
+            }
+        }
+
+        // Background reader coroutine with stateful UTF-8 decoding across partial reads
+        readerJob = scope.launch(Dispatchers.IO) {
+            val decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE)
+
+            val pendingBytes = ByteArray(16)
+            var pendingLen = 0
+            val charBuffer = CharBuffer.allocate(8192)
+
+            while (isActive && _isRunning.value) {
+                val fd = masterFd.get()
+                if (fd < 0) break
+                val chunk = PtyBridge.readFromFd(fd, 4096) ?: break
+
+                val combined = ByteArray(pendingLen + chunk.size)
+                if (pendingLen > 0) {
+                    System.arraycopy(pendingBytes, 0, combined, 0, pendingLen)
+                }
+                System.arraycopy(chunk, 0, combined, pendingLen, chunk.size)
+
+                val byteBuf = ByteBuffer.wrap(combined)
+                charBuffer.clear()
+                decoder.decode(byteBuf, charBuffer, false)
+                charBuffer.flip()
+
+                pendingLen = byteBuf.remaining().coerceAtMost(pendingBytes.size)
+                if (pendingLen > 0) {
+                    byteBuf.get(pendingBytes, 0, pendingLen)
+                }
+
+                if (charBuffer.hasRemaining()) {
+                    val decoded = charBuffer.toString()
+                    synchronized(emulator) {
+                        emulator.processText(decoded)
+                    }
+                    _renderRevision.value++
+                }
+            }
+
+            val pid = childPid.getAndSet(-1)
+            val exitCode = if (pid > 0) PtyBridge.waitForProcess(pid) else 0
+            _isRunning.value = false
+            synchronized(emulator) {
+                emulator.processText("\r\n\u001B[33m[Process exited with code $exitCode]\u001B[0m\r\n")
+            }
+            _renderRevision.value++
+        }
+    }
+
+    fun write(text: String) {
+        if (!_isRunning.value) return
+        writeChannel.trySend(text.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    fun writeBytes(bytes: ByteArray) {
+        if (!_isRunning.value) return
+        writeChannel.trySend(bytes)
+    }
+
+    fun sendSigInt() {
+        val pid = childPid.get()
+        if (pid > 0) PtyBridge.sendSignal(pid, 2) // SIGINT
+        writeBytes(byteArrayOf(3)) // ^C
+    }
+
+    fun sendSigTstp() {
+        writeBytes(byteArrayOf(26)) // ^Z
+    }
+
+    fun clearScreen() {
+        synchronized(emulator) {
+            emulator.buffer.clearScreen(3)
+            emulator.buffer.cursorRow = 0
+            emulator.buffer.cursorCol = 0
+        }
+        _renderRevision.value++
+        write("\u000C")
+    }
+
+    fun resize(rows: Int, cols: Int) {
+        synchronized(emulator) {
+            emulator.buffer.resize(rows, cols)
+        }
+        _renderRevision.value++
+        val fd = masterFd.get()
+        if (fd >= 0 && _isRunning.value) {
+            PtyBridge.setPtyWindowSize(fd, rows, cols)
+        }
+    }
+
+    fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        _isRunning.value = false
+        writeChannel.close()
+        writerJob?.cancel()
+        readerJob?.cancel()
+        val fd = masterFd.getAndSet(-1)
+        val pid = childPid.getAndSet(-1)
+        PtyBridge.closeAndWait(fd, pid)
+    }
+}
