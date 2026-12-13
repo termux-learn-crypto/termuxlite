@@ -25,7 +25,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.layout.LazyColumn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Default.Edit
+import androidx.compose.material.icons.Default.Terminal
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
@@ -94,6 +96,7 @@ fun TerminalScreen(viewModel: TerminalViewModel) {
     var searchQuery by remember { mutableStateOf("") }
     var renameIndex by remember { mutableStateOf<Int?>(null) }
     var renameText by remember { mutableStateOf("") }
+    var showAllTerminals by remember { mutableStateOf(false) }
 
     val clipboard = LocalClipboardManager.current
 
@@ -203,6 +206,32 @@ fun TerminalScreen(viewModel: TerminalViewModel) {
                         }
                     }
                 }
+
+                // All Terminals pill
+                Surface(
+                    modifier = Modifier.clickable { showAllTerminals = true },
+                    color = theme.surface,
+                    shape = RoundedCornerShape(16.dp),
+                    elevation = 2.dp
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Terminal,
+                            contentDescription = "All Terminals",
+                            tint = theme.foreground,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "${sessions.size}",
+                            color = theme.foreground,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
                 IconButton(onClick = { viewModel.createNewSession() }, modifier = Modifier.size(28.dp)) {
                     Icon(Icons.Default.Add, contentDescription = "New Session", tint = theme.accent, modifier = Modifier.size(18.dp))
                 }
@@ -376,6 +405,91 @@ fun TerminalScreen(viewModel: TerminalViewModel) {
                 TextButton(onClick = { renameIndex = null }) { Text("Cancel") }
             }
         )
+    }
+
+    if (showAllTerminals) {
+        AlertDialog(
+            onDismissRequest = { showAllTerminals = false },
+            title = { Text("All Terminals (${sessions.size})") },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.createNewSession()
+                    showAllTerminals = false
+                }) { Text("Create New") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAllTerminals = false }) { Text("Dismiss") }
+            }
+        ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalScroll = rememberLazyListState(),
+                contentPadding = PaddingValues(8.dp),
+            ) {
+                items(sessions.size) { index ->
+                    val session = sessions[index]
+                    val isActive = index == activeIndex
+                    val title by session.title.collectAsState()
+                    val isProot by session.isLinuxProot.collectAsState()
+                    val isRunning by session.isRunning.collectAsState()
+                    val mode = if (isProot) "Debian PRoot" else "Shell"
+                    val status = if (isRunning) "Running" else "Exited"
+
+                    Surface(
+                        color = theme.surface,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.clickable {
+                            viewModel.selectSession(index)
+                            showAllTerminals = false
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "● $title",
+                                color = if (isActive) theme.accent else theme.foreground,
+                                fontSize = 12.sp,
+                            )
+                            Text(
+                                text = "$mode • $status",
+                                color = theme.foreground.copy(alpha = 0.7f),
+                                fontSize = 11.sp,
+                            )
+                            if (sessions.size > 1) {
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = "Rename",
+                                    tint = theme.foreground.copy(alpha = 0.6f),
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .clickable {
+                                            renameIndex = index
+                                            showAllTerminals = false
+                                        }
+                                )
+                                if (sessions.size > 1) {
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Close",
+                                        tint = theme.foreground.copy(alpha = 0.6f),
+                                        modifier = Modifier
+                                            .size(14.dp)
+                                            .clickable {
+                                                viewModel.closeSession(index)
+                                                showAllTerminals = false
+                                            }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
