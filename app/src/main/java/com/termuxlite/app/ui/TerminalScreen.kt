@@ -17,12 +17,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
@@ -92,7 +94,6 @@ fun TerminalScreen(viewModel: TerminalViewModel) {
     var renameIndex by remember { mutableStateOf<Int?>(null) }
     var renameText by remember { mutableStateOf("") }
 
-    val scrollState = rememberScrollState()
     val clipboard = LocalClipboardManager.current
 
     val composeFontFamily = when (fontFamilyEnum) {
@@ -101,16 +102,17 @@ fun TerminalScreen(viewModel: TerminalViewModel) {
         TerminalFontFamily.SERIF -> FontFamily.Serif
     }
 
-    val renderedOutput = remember(revision, theme, searchQuery, activeSession) {
+    val renderedLines = remember(revision, theme, searchQuery, activeSession) {
         activeSession?.let {
-            synchronized(it.emulator) {
-                it.emulator.buffer.renderAnnotatedString(theme, searchQuery)
-            }
-        }
+            it.emulator.buffer.renderAnnotatedLines(theme, searchQuery)
+        } ?: emptyList()
     }
+    val listState = rememberLazyListState()
 
-    LaunchedEffect(revision, scrollState.maxValue) {
-        scrollState.scrollTo(scrollState.maxValue)
+    LaunchedEffect(revision, renderedLines.size) {
+        if (listState.firstVisibleItemIndex != renderedLines.size - 1) {
+            listState.scrollToItem(renderedLines.lastIndex)
+        }
     }
 
     Column(
@@ -255,21 +257,23 @@ fun TerminalScreen(viewModel: TerminalViewModel) {
         }
 
         // Terminal Output Viewport
-        Box(
+        LazyColumn(
+            state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .verticalScroll(scrollState)
                 .padding(horizontal = 10.dp, vertical = 8.dp)
         ) {
-            if (renderedOutput != null) {
-                SelectionContainer {
-                    Text(
-                        text = renderedOutput,
-                        fontFamily = composeFontFamily,
-                        fontSize = fontSizeSp.sp,
-                        lineHeight = (fontSizeSp * 1.35f).sp
-                    )
+            if (renderedLines.isNotEmpty()) {
+                items(renderedLines.indices) { index ->
+                    SelectionContainer {
+                        Text(
+                            text = renderedLines[index],
+                            fontFamily = composeFontFamily,
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = (fontSizeSp * 1.35f).sp
+                        )
+                    }
                 }
             }
         }

@@ -315,6 +315,67 @@ class TerminalScreenBuffer(
         return builder.toAnnotatedString()
     }
 
+    fun renderAnnotatedLines(theme: TerminalTheme, searchQuery: String = ""): List<AnnotatedString> {
+        val allRows = mutableListOf<Array<TerminalCell>>()
+        if (!usingAltScreen) {
+            allRows.addAll(scrollback)
+        }
+        val grid = activeGrid()
+        val visibleLimit = if (usingAltScreen) rows else maxOf(cursorRow + 1, grid.indexOfLast { r -> r.any { it.char != ' ' } } + 1)
+        for (r in 0 until visibleLimit.coerceIn(1, rows)) {
+            allRows.add(grid[r])
+        }
+
+        val queryLower = searchQuery.lowercase()
+        val cursorAbsoluteRow = if (usingAltScreen) cursorRow else scrollback.size + cursorRow
+
+        return allRows.indices.mapIndexed { rowIdx, _ ->
+            val builder = AnnotatedString.Builder()
+            val row = allRows[rowIdx]
+            val trimmedLen = if (rowIdx == cursorAbsoluteRow) {
+                maxOf(cursorCol + 1, row.indexOfLast { it.char != ' ' } + 1).coerceAtMost(cols)
+            } else {
+                (row.indexOfLast { it.char != ' ' } + 1).coerceAtLeast(0)
+            }
+            val rowText = if (trimmedLen > 0) String(CharArray(trimmedLen) { row[it].char }) else ""
+            val matchStart = if (queryLower.isNotEmpty()) rowText.lowercase().indexOf(queryLower) else -1
+
+            for (c in 0 until trimmedLen) {
+                val cell = row[c]
+                val style = cell.style
+                val isCursor = cursorVisible && rowIdx == cursorAbsoluteRow && c == cursorCol
+                val isSearchMatch = matchStart >= 0 && c in matchStart until (matchStart + queryLower.length)
+
+                var fg = resolveColor(style.fgColor, theme, isFg = true)
+                var bg = resolveColor(style.bgColor, theme, isFg = false)
+
+                if (style.inverse || isCursor) {
+                    val tmp = fg
+                    fg = if (bg == Color.Unspecified) theme.background else bg
+                    bg = if (isCursor) theme.cursor else tmp
+                }
+                if (isSearchMatch) {
+                    bg = Color(0xFFD29922)
+                    fg = Color(0xFF000000)
+                }
+
+                builder.pushStyle(
+                    SpanStyle(
+                        color = fg,
+                        background = bg,
+                        fontWeight = if (style.bold) FontWeight.Bold else FontWeight.Normal,
+                        fontStyle = if (style.italic) FontStyle.Italic else FontStyle.Normal,
+                        textDecoration = if (style.underline) TextDecoration.Underline else TextDecoration.None
+                    )
+                )
+                builder.append(cell.char)
+                builder.pop()
+            }
+            builder.append('\n')
+            return@mapIndexed builder.toAnnotatedString()
+        }
+    }
+
     private fun resolveColor(code: Int, theme: TerminalTheme, isFg: Boolean): Color {
         return when {
             code == TerminalStyle.DEFAULT_FG -> theme.foreground
