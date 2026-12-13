@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -265,7 +266,7 @@ fun TerminalScreen(viewModel: TerminalViewModel) {
                 .padding(horizontal = 10.dp, vertical = 8.dp)
         ) {
             if (renderedLines.isNotEmpty()) {
-                items(renderedLines.indices) { index ->
+                items(renderedLines.size) { index: Int ->
                     SelectionContainer {
                         Text(
                             text = renderedLines[index],

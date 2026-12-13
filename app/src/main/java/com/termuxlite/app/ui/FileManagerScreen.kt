@@ -62,6 +62,20 @@ fun FileManagerScreen(
     var showHidden by remember { mutableStateOf(true) }
     var refreshTick by remember { mutableStateOf(0) }
 
+    fun isProtected(file: File): Boolean {
+        // Critical Linux config files inside homeDir
+        val criticalFiles = listOf(".bashrc", ".bash_profile", ".bash_history")
+        val isCriticalConfig = file.parentFile == viewModel.envManager.homeDir &&
+            file.name in criticalFiles
+        // Protected directories
+        val isProtectedDir = file == viewModel.envManager.homeDir ||
+            file == viewModel.envManager.usrDir ||
+            file == viewModel.envManager.tmpDir ||
+            file == viewModel.envManager.varDir ||
+            file == viewModel.envManager.rootfsDir
+        return isCriticalConfig || isProtectedDir
+    }
+
     var clipboardFile by remember { mutableStateOf<Pair<File, Boolean>?>(null) } // file, isMove
     var createDialogType by remember { mutableStateOf<String?>(null) }
     var newItemName by remember { mutableStateOf("") }
@@ -196,7 +210,8 @@ fun FileManagerScreen(
                             append(if (file.canExecute()) "x" else "-")
                         }
                         val sizeText = if (file.isDirectory) "dir" else "${file.length()} B"
-                        Text("$perms  $sizeText", color = theme.foreground.copy(alpha = 0.55f), fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        val subtitle = "$perms  $sizeText${if (isProtected(file)) "  • protected" else ""}"
+                        Text(subtitle, color = theme.foreground.copy(alpha = 0.55f), fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     }
                     IconButton(onClick = { menuOpen = true }) {
                         Icon(Icons.Default.MoreVert, contentDescription = "Actions", tint = theme.foreground)
@@ -208,14 +223,30 @@ fun FileManagerScreen(
                             DropdownMenuItem(text = { Text("Open in Vim") }, onClick = { menuOpen = false; viewModel.openInEditor("vim", file) })
                             DropdownMenuItem(text = { Text("Export to Android") }, onClick = { menuOpen = false; onRequestExportFile(file) })
                         }
-                        DropdownMenuItem(text = { Text("Copy") }, onClick = { menuOpen = false; clipboardFile = file to false })
-                        DropdownMenuItem(text = { Text("Move") }, onClick = { menuOpen = false; clipboardFile = file to true })
-                        DropdownMenuItem(text = { Text("Rename") }, onClick = { menuOpen = false; renameTarget = file; renameInput = file.name })
-                        DropdownMenuItem(text = { Text("Delete") }, onClick = {
-                            menuOpen = false
-                            file.deleteRecursively()
-                            refreshTick++
-                        })
+                        DropdownMenuItem(
+                            text = { Text("Copy") },
+                            onClick = { menuOpen = false; clipboardFile = file to false },
+                            enabled = !isProtected(file)
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Move") },
+                            onClick = { menuOpen = false; clipboardFile = file to true },
+                            enabled = !isProtected(file)
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Rename") },
+                            onClick = { menuOpen = false; renameTarget = file; renameInput = file.name },
+                            enabled = !isProtected(file)
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete") },
+                            onClick = {
+                                menuOpen = false
+                                file.deleteRecursively()
+                                refreshTick++
+                            },
+                            enabled = !isProtected(file)
+                        )
                     }
                 }
             }
