@@ -1,6 +1,14 @@
 # KaliRootless
 
+[![Download Latest Release](https://img.shields.io/github/v/release/termux-learn-crypto/termuxlite?display_name=tag&label=Download%20Latest%20Release)](https://github.com/termux-learn-crypto/termuxlite/releases/latest)
+
 KaliRootless is an Android terminal app (ARM64) that runs **Kali Rolling** or **Debian Bookworm** userspace via **PRoot** — no root required.
+
+## Screenshots
+
+| | | | |
+|---|---|---|---|
+| ![KaliRootless screenshot 1](docs/screenshots/screenshot-1.jpg) | ![KaliRootless screenshot 2](docs/screenshots/screenshot-2.jpg) | ![KaliRootless screenshot 3](docs/screenshots/screenshot-3.jpg) | ![KaliRootless screenshot 4](docs/screenshots/screenshot-4.jpg) |
 
 ## Features
 
