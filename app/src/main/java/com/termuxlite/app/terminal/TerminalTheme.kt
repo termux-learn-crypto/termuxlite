@@ -41,7 +41,7 @@ object TerminalThemes {
     )
 
     val TermuxDark = TerminalTheme(
-        name = "Termux Dark",
+        name = "Classic Dark",
         background = Color(0xFF0D1117),
         foreground = Color(0xFFE6EDF3),
         surface = Color(0xFF161B22),
@@ -195,5 +195,8 @@ object TerminalThemes {
         Solarized, Gruvbox, OneDark, Nord, TokyoNight
     )
 
-    fun byName(name: String): TerminalTheme = all.firstOrNull { it.name == name } ?: KaliDark
+    fun byName(name: String): TerminalTheme {
+        if (name == "Termux Dark") return TermuxDark
+        return all.firstOrNull { it.name == name } ?: KaliDark
+    }
 }

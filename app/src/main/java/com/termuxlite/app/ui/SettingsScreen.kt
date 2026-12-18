@@ -165,9 +165,9 @@ fun SettingsScreen(viewModel: TerminalViewModel) {
                     Text("Live preview", color = theme.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     Surface(color = theme.surface, shape = RoundedCornerShape(8.dp)) {
                         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("termuxlite@kali:~$ echo hello", color = theme.foreground, fontFamily = FontFamily.Monospace, fontSize = fontSize.sp)
+                            Text("root@kali:~# echo hello", color = theme.foreground, fontFamily = FontFamily.Monospace, fontSize = fontSize.sp)
                             Text("hello", color = theme.palette.getOrNull(2) ?: theme.foreground, fontFamily = FontFamily.Monospace, fontSize = fontSize.sp)
-                            Text("termuxlite@kali:~$ █", color = theme.cursor, fontFamily = FontFamily.Monospace, fontSize = fontSize.sp)
+                            Text("root@kali:~# █", color = theme.cursor, fontFamily = FontFamily.Monospace, fontSize = fontSize.sp)
                         }
                     }
                 }

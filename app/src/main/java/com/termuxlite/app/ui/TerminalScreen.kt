@@ -57,6 +57,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -162,6 +163,21 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
             detectedPort = null
         } else if (port != dismissedPort) {
             detectedPort = port
+        }
+    }
+
+    BackHandler(enabled = showOverflowMenu || showGitPanel || showClipboardSheet || showSnippets || searchVisible) {
+        when {
+            showOverflowMenu -> showOverflowMenu = false
+            showGitPanel -> showGitPanel = false
+            showClipboardSheet -> showClipboardSheet = false
+            showSnippets -> showSnippets = false
+            searchVisible -> {
+                searchQuery = ""
+                searchMatchLabel = "0/0"
+                terminalViewRef?.clearSearch()
+                searchVisible = false
+            }
         }
     }
 
@@ -787,8 +803,7 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
                     )
                     Button(
                         onClick = {
-                            val msg = gitCommitMessage.replace("'", "'\\''")
-                            viewModel.runGitCommand(viewModel.envManager.homeDir, "add -A && git commit -m '$msg'")
+                            viewModel.runGitCommitAll(viewModel.envManager.homeDir, gitCommitMessage)
                             showGitPanel = false
                         },
                         enabled = gitCommitMessage.isNotBlank(),

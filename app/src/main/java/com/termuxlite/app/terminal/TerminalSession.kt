@@ -48,7 +48,11 @@ class TerminalSession(
 
     private var readerJob: Job? = null
     private var writerJob: Job? = null
-    private val writeChannel = Channel<ByteArray>(capacity = Channel.UNLIMITED)
+    private var writeChannel = Channel<ByteArray>(capacity = Channel.UNLIMITED)
+    private var lastScope: CoroutineScope? = null
+    private var lastRows: Int = 28
+    private var lastCols: Int = 80
+    @Volatile var onRestartRequested: (() -> Unit)? = null
 
     fun rename(newTitle: String) {
         if (newTitle.isNotBlank()) {
@@ -58,6 +62,13 @@ class TerminalSession(
 
     fun start(scope: CoroutineScope, rows: Int = 28, cols: Int = 80) {
         if (_isRunning.value || closed.get()) return
+        lastScope = scope
+        lastRows = rows
+        lastCols = cols
+        // Recreate channel in case a previous start cycle closed it.
+        if (writeChannel.isClosedForSend || writeChannel.isClosedForReceive) {
+            writeChannel = Channel(capacity = Channel.UNLIMITED)
+        }
 
         val spec = envManager.buildShellLaunchSpec()
         _isLinuxProot.value = spec.isLinuxProot
@@ -155,12 +166,22 @@ class TerminalSession(
     }
 
     fun write(text: String) {
-        if (!_isRunning.value) return
+        if (!_isRunning.value) {
+            if (text == "\r" || text == "\n" || text == "\r\n") {
+                onRestartRequested?.invoke() ?: restart()
+            }
+            return
+        }
         writeChannel.trySend(text.toByteArray(StandardCharsets.UTF_8))
     }
 
     fun writeBytes(bytes: ByteArray) {
-        if (!_isRunning.value) return
+        if (!_isRunning.value) {
+            if (bytes.size == 1 && (bytes[0] == 13.toByte() || bytes[0] == 10.toByte())) {
+                onRestartRequested?.invoke() ?: restart()
+            }
+            return
+        }
         writeChannel.trySend(bytes)
     }
 
@@ -195,14 +216,34 @@ class TerminalSession(
         }
     }
 
+    /**
+     * Restarts the shell in this same session object after it has exited.
+     * Safe to call from UI/VM when the process is no longer running.
+     */
+    fun restart(rows: Int = lastRows, cols: Int = lastCols) {
+        val scope = lastScope ?: return
+        if (_isRunning.value || closed.get()) return
+        // Clean up any leftover process resources before starting fresh.
+        val oldFd = masterFd.getAndSet(-1)
+        val oldPid = childPid.getAndSet(-1)
+        if (oldFd >= 0 || oldPid > 0) {
+            // Close PTY fd first to unblock any native read, then wait.
+            runCatching { PtyBridge.closeAndWait(oldFd, oldPid) }
+        }
+        writerJob?.cancel()
+        readerJob?.cancel()
+        start(scope, rows, cols)
+    }
+
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         _isRunning.value = false
-        writeChannel.close()
-        writerJob?.cancel()
-        readerJob?.cancel()
+        runCatching { writeChannel.close() }
+        // Close PTY fd before cancelling the blocking native read job so threads never hang.
         val fd = masterFd.getAndSet(-1)
         val pid = childPid.getAndSet(-1)
-        PtyBridge.closeAndWait(fd, pid)
+        runCatching { PtyBridge.closeAndWait(fd, pid) }
+        writerJob?.cancel()
+        readerJob?.cancel()
     }
 }

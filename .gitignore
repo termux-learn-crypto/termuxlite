@@ -26,3 +26,6 @@ app/build/
 secrets.properties
 /keystore.properties
 /signing.properties
+keystore.properties
+local.properties
+*.zip

@@ -16,8 +16,6 @@ KaliRootless is an Android terminal app (ARM64) that runs **Kali Rolling** or **
 - **Custom canvas terminal** with natural scroll, text selection, and safe bracketed paste
 - **Find in Scrollback** search bar (match jump/highlight)
 - **1-Tap Packages** installer UI with live install output
-- **Split-Screen** terminal view
-- **SSH Manager**
 - **Snippets** (save/paste/run commands)
 - **Clipboard History** (quick paste recent copies)
 - **Code Editor** for config/scripts

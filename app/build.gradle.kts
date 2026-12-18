@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -12,8 +14,8 @@ android {
         applicationId = "com.termuxlite.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 4
+        versionName = "2.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildToolsVersion = "37.0.0"
@@ -28,9 +30,28 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val props = Properties()
+            val propsFile = rootProject.file("keystore.properties")
+            if (propsFile.exists()) {
+                propsFile.inputStream().use { props.load(it) }
+            }
+            val storePath = (props.getProperty("storeFile") ?: System.getenv("KALIROOTLESS_STORE_FILE"))?.trim()
+            if (!storePath.isNullOrEmpty()) {
+                storeFile = file(storePath)
+            }
+            storePassword = props.getProperty("storePassword") ?: System.getenv("KALIROOTLESS_STORE_PASSWORD")
+            keyAlias = props.getProperty("keyAlias") ?: System.getenv("KALIROOTLESS_KEY_ALIAS")
+            keyPassword = props.getProperty("keyPassword") ?: System.getenv("KALIROOTLESS_KEY_PASSWORD")
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

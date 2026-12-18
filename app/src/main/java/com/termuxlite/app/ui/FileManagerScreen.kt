@@ -246,7 +246,10 @@ fun FileManagerScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { currentDir = currentDir.parentFile!! }
+                            .clickable {
+                                val parent = currentDir.parentFile ?: return@clickable
+                                currentDir = parent
+                            }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -500,8 +503,7 @@ fun FileManagerScreen(
                     )
                     Button(
                         onClick = {
-                            val msg = gitCommitMessage.replace("'", "'\\''")
-                            viewModel.runGitCommand(currentDir, "add -A && git commit -m '$msg'")
+                            viewModel.runGitCommitAll(currentDir, gitCommitMessage)
                             showGitPanel = false
                         },
                         enabled = gitCommitMessage.isNotBlank(),

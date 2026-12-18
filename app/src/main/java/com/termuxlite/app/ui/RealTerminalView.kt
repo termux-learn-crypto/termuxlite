@@ -107,6 +107,7 @@ class RealTerminalView @JvmOverloads constructor(
     private var searchMatches: List<SearchMatch> = emptyList()
     private var activeMatchIndex: Int = -1
     private var lastSearchRevision: Long = -1L
+    private var lastSearchScrollbackSize: Int = -1
 
     // ---- Text selection ---------------------------------------------------
     private data class CellPos(val absRow: Int, val col: Int) : Comparable<CellPos> {
@@ -233,7 +234,12 @@ class RealTerminalView @JvmOverloads constructor(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        recomputeGrid(forceResize = true)
+        if (w > 0 && h > 0) {
+            // Wait for a settled layout pass before resizing the PTY/buffer.
+            post {
+                if (isAttachedToWindow) recomputeGrid(forceResize = true)
+            }
+        }
     }
 
     private fun recomputeGrid(forceResize: Boolean = false) {
@@ -241,15 +247,32 @@ class RealTerminalView @JvmOverloads constructor(
         val w = width
         val h = height
         if (w <= 0 || h <= 0) return
+        if (!isLaidOut) return
         val padX = paddingLeft + paddingRight
         val padY = paddingTop + paddingBottom
-        val cols = ((w - padX) / cellWidthPx).toInt().coerceIn(20, 240)
-        val rows = ((h - padY) / cellHeightPx).toInt().coerceIn(8, 140)
-        if (forceResize || cols != lastCols || rows != lastRows) {
-            lastCols = cols
-            lastRows = rows
+        val usableW = w - padX
+        val usableH = h - padY
+        if (usableW <= 0f || usableH <= 0f) return
+        val cols = (usableW / cellWidthPx).toInt()
+        val rows = (usableH / cellHeightPx).toInt()
+        // Guard transient/tiny layout dimensions (e.g. during Settings -> Terminal return).
+        if (cols < 20 || rows < 5) return
+        val safeCols = cols.coerceIn(20, 240)
+        val safeRows = rows.coerceIn(8, 140)
+
+        val (bufferRows, bufferCols) = synchronized(s.emulator) {
+            s.emulator.buffer.rows to s.emulator.buffer.cols
+        }
+        val sizeChanged = safeCols != lastCols || safeRows != lastRows
+        val bufferMismatch = safeCols != bufferCols || safeRows != bufferRows
+        if (!bufferMismatch && !sizeChanged) return
+        if (!bufferMismatch && !forceResize) return
+
+        lastCols = safeCols
+        lastRows = safeRows
+        if (bufferMismatch) {
             // Resize PTY+buffer to exact grid (drives TIOCSWINSZ/SIGWINCH in TerminalSession)
-            s.resize(rows, cols)
+            s.resize(safeRows, safeCols)
         }
     }
 
@@ -931,7 +954,10 @@ class RealTerminalView @JvmOverloads constructor(
             recomputeGrid(forceResize = false)
         }
         syncSelectionState(s, allowInvalidate = false)
-        if (searchQuery.isNotEmpty() && rev != lastSearchRevision) {
+        val scrollbackSizeNow = synchronized(s.emulator) {
+            if (s.emulator.buffer.isAlternateScreen()) 0 else s.emulator.buffer.scrollback.size
+        }
+        if (searchQuery.isNotEmpty() && (rev != lastSearchRevision || scrollbackSizeNow != lastSearchScrollbackSize)) {
             val activeAbs = searchMatches.getOrNull(activeMatchIndex)?.absRow
             recomputeSearchMatches()
             activeMatchIndex = if (searchMatches.isEmpty()) {
@@ -941,8 +967,10 @@ class RealTerminalView @JvmOverloads constructor(
                 (if (idx < 0) searchMatches.lastIndex else idx).coerceIn(0, searchMatches.lastIndex)
             }
             lastSearchRevision = rev
+            lastSearchScrollbackSize = scrollbackSizeNow
         } else if (searchQuery.isEmpty()) {
             lastSearchRevision = rev
+            lastSearchScrollbackSize = scrollbackSizeNow
         }
 
         val buffer = s.emulator.buffer
@@ -1146,6 +1174,7 @@ class RealTerminalView @JvmOverloads constructor(
         searchMatches = emptyList()
         activeMatchIndex = -1
         lastSearchRevision = -1L
+        lastSearchScrollbackSize = -1
         invalidate()
     }
 
@@ -1254,6 +1283,10 @@ class RealTerminalView @JvmOverloads constructor(
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() ?: return
         if (clip.isEmpty()) return
+        if (clip.length > 256 * 1024) {
+            Toast.makeText(context, "Clipboard too large to paste safely (max 256 KB)", Toast.LENGTH_SHORT).show()
+            return
+        }
 
         // Normalize line endings and strip trailing newlines so a copied command
         // never auto-executes on paste. (User presses Enter intentionally.)

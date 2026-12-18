@@ -1,5 +1,6 @@
 package com.termuxlite.app.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,6 +10,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -21,6 +24,7 @@ import android.os.Vibrator
 import android.provider.Settings
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.termuxlite.app.MainActivity
 import com.termuxlite.app.terminal.SessionManager
@@ -31,6 +35,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -70,13 +75,35 @@ class TerminalService : Service() {
     private val bridgeRunning = AtomicBoolean(false)
     private var bridgeThread: Thread? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val bridgeExecutor = Executors.newFixedThreadPool(4)
 
     override fun onCreate() {
         super.onCreate()
         SessionManager.init(applicationContext)
         createNotificationChannels()
-        startForeground(NOTIFICATION_ID, buildNotification())
+        startForegroundSafe()
         startBridge()
+    }
+
+    private fun canPostNotifications(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else true
+    }
+
+    private fun startForegroundSafe() {
+        val notification = buildNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: SecurityException) {
+            android.util.Log.w("TermuxLiteService", "startForeground denied: ${e.message}")
+        } catch (e: IllegalStateException) {
+            android.util.Log.w("TermuxLiteService", "startForeground failed: ${e.message}")
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -111,13 +138,13 @@ class TerminalService : Service() {
 
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) {
-            refreshNotification()
-            return
+            // Renew timeout on repeated acquire/toggle.
+            runCatching { wakeLock?.release() }
         }
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TermuxLite::SessionWakeLock").apply {
             setReferenceCounted(false)
-            acquire()
+            acquire(2 * 60 * 60 * 1000L) // 2h safety timeout, renewable
         }
         refreshNotification()
     }
@@ -162,8 +189,13 @@ class TerminalService : Service() {
     }
 
     private fun refreshNotification() {
+        if (!canPostNotifications()) return
         val manager = getSystemService(NotificationManager::class.java) ?: return
-        manager.notify(NOTIFICATION_ID, buildNotification())
+        try {
+            manager.notify(NOTIFICATION_ID, buildNotification())
+        } catch (e: SecurityException) {
+            android.util.Log.w("TermuxLiteService", "notify denied: ${e.message}")
+        }
     }
 
     private fun buildNotification(): Notification {
@@ -235,7 +267,19 @@ class TerminalService : Service() {
                     } catch (_: Exception) {
                         break
                     }
-                    Thread { handleConnection(socket) }.apply { isDaemon = true }.start()
+                    try {
+                        socket.soTimeout = 5000
+                        bridgeExecutor.execute {
+                            try {
+                                handleConnection(socket)
+                            } catch (_: Exception) {
+                            } finally {
+                                runCatching { socket.close() }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        runCatching { socket.close() }
+                    }
                 }
             } catch (e: Exception) {
                 // Port already in use (e.g. service restarted); keep running without bridge.

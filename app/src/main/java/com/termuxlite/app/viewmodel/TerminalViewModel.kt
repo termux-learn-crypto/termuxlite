@@ -903,13 +903,19 @@ echo __PACK_DONE__""".trimIndent()
 
     fun uninstallPackage(id: String, aptPackages: String) {
         if (_installingPackage.value != null) return
+        val safe = aptPackages.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (safe.isEmpty() || safe.any { !it.matches(Regex("[A-Za-z0-9.+\\-:]+")) }) {
+            _packageInstallLog.value = "Invalid package name."
+            return
+        }
+        val safePkgs = safe.joinToString(" ")
         viewModelScope.launch {
             _installingPackage.value = "remove:$id"
             _packageInstallLog.value = "Uninstalling $id..."
             val command = """
                 set -e
                 export DEBIAN_FRONTEND=noninteractive
-                DEBIAN_FRONTEND=noninteractive apt-get remove -y $aptPackages
+                DEBIAN_FRONTEND=noninteractive apt-get remove -y $safePkgs
             """.trimIndent()
             val ok = withContext(Dispatchers.IO) {
                 runProotCommandStreaming(command) { appendPackageLog(it) }
@@ -1275,8 +1281,22 @@ echo __PACK_DONE__""".trimIndent()
     }
 
     fun runGitCommand(dir: File, command: String) {
+        val allowed = setOf("status -sb", "pull --rebase", "push", "log --oneline -n 20", "branch --show-current")
+        val trimmed = command.trim()
+        if (trimmed !in allowed) {
+            _storageNotice.value = "Blocked unsupported git command."
+            return
+        }
         val session = SessionManager.getOrCreateNamedSession("git", getApplication())
-        session.write("cd ${shellQuote(toShellPath(dir))} && git $command\n")
+        session.write("cd ${shellQuote(toShellPath(dir))} && git $trimmed\n")
+        _destination.value = AppDestination.TERMINAL
+    }
+
+    fun runGitCommitAll(dir: File, message: String) {
+        val msg = message.trim().replace("\n", " ").take(200)
+        if (msg.isBlank()) return
+        val session = SessionManager.getOrCreateNamedSession("git", getApplication())
+        session.write("cd ${shellQuote(toShellPath(dir))} && git add -A && git commit -m ${shellQuote(msg)}\n")
         _destination.value = AppDestination.TERMINAL
     }
 

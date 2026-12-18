@@ -42,7 +42,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.viewinterop.AndroidView
 import android.widget.ImageView
 import androidx.compose.ui.text.font.FontWeight
@@ -144,13 +143,13 @@ class MainActivity : ComponentActivity() {
             Box(modifier = Modifier.fillMaxSize()) {
                 // Terminal/bootstrap loads underneath; splash overlays on cold start only.
                 Box(modifier = Modifier.fillMaxSize()) {
-                    // System Back Navigation: editor -> files, other screens -> terminal.
+                    // System Back Navigation: let EDITOR own back (unsaved-changes prompt).
                     BackHandler(
                         enabled = destination != AppDestination.TERMINAL &&
-                            destination != AppDestination.BOOTSTRAP
+                            destination != AppDestination.BOOTSTRAP &&
+                            destination != AppDestination.EDITOR
                     ) {
                         when (destination) {
-                            AppDestination.EDITOR -> viewModel.navigate(AppDestination.FILES)
                             AppDestination.STORE,
                             AppDestination.BROWSER,
                             AppDestination.FILES,
@@ -295,6 +294,7 @@ class MainActivity : ComponentActivity() {
                     } else {
                         Toast.makeText(this@MainActivity, "Could not save shared file", Toast.LENGTH_SHORT).show()
                     }
+                    viewModel.navigate(AppDestination.TERMINAL)
                 }
             }
             !sharedText.isNullOrEmpty() || type.startsWith("text/") -> {
@@ -303,6 +303,7 @@ class MainActivity : ComponentActivity() {
                     viewModel.pasteSharedText(text)
                     Toast.makeText(this, "Pasted shared text", Toast.LENGTH_SHORT).show()
                 }
+                viewModel.navigate(AppDestination.TERMINAL)
             }
         }
     }

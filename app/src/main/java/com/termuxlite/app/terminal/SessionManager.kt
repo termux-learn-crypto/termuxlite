@@ -18,6 +18,7 @@ import java.util.UUID
  * and continue running while the foreground TerminalService is active.
  */
 object SessionManager {
+    private val lock = Any()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val _sessions = MutableStateFlow<List<TerminalSession>>(emptyList())
@@ -30,10 +31,10 @@ object SessionManager {
     private var envManager: LinuxEnvironmentManager? = null
 
     /** When enabled, sessions are removed automatically as soon as their shell exits. */
-    var autoCloseExitedEnabled: Boolean = false
+    @Volatile var autoCloseExitedEnabled: Boolean = false
 
     /** Optional command written into every freshly created shell. */
-    var startupCommand: String? = null
+    @Volatile var startupCommand: String? = null
 
     fun init(context: Context) {
         if (envManager == null) {
@@ -45,16 +46,20 @@ object SessionManager {
     }
 
     fun createNewSession(context: Context): TerminalSession {
-        val manager = envManager ?: LinuxEnvironmentManager(context.applicationContext).also { envManager = it }
-        val session = TerminalSession(
-            id = UUID.randomUUID().toString(),
-            initialTitle = "bash ${counter++}",
-            envManager = manager
-        )
-        session.start(serviceScope)
-        val updated = _sessions.value + session
-        _sessions.value = updated
-        _activeIndex.value = updated.lastIndex
+        val session: TerminalSession
+        synchronized(lock) {
+            val manager = envManager ?: LinuxEnvironmentManager(context.applicationContext).also { envManager = it }
+            session = TerminalSession(
+                id = UUID.randomUUID().toString(),
+                initialTitle = "bash ${counter++}",
+                envManager = manager
+            )
+            session.onRestartRequested = { restartSessionById(session.id, context) }
+            session.start(serviceScope)
+            val updated = _sessions.value + session
+            _sessions.value = updated
+            _activeIndex.value = (updated.lastIndex).coerceAtLeast(0)
+        }
 
         startupCommand?.takeIf { it.isNotBlank() }?.let { cmd ->
             serviceScope.launch {
@@ -65,11 +70,10 @@ object SessionManager {
 
         if (autoCloseExitedEnabled) {
             serviceScope.launch {
-                // Wait until the shell has started, then for it to exit.
-                session.isRunning.first { it }
-                session.isRunning.first { !it }
+                runCatching { session.isRunning.first { it } }
+                runCatching { session.isRunning.first { !it } }
                 if (autoCloseExitedEnabled) {
-                    val current = _sessions.value.indexOf(session)
+                    val current = synchronized(lock) { _sessions.value.indexOfFirst { it.id == session.id } }
                     if (current >= 0) closeSession(current, context.applicationContext)
                 }
             }
@@ -78,27 +82,35 @@ object SessionManager {
     }
 
     fun selectSession(index: Int) {
-        if (index in _sessions.value.indices) {
-            _activeIndex.value = index
+        synchronized(lock) {
+            if (index in _sessions.value.indices) {
+                _activeIndex.value = index
+            }
         }
     }
 
     fun renameSession(index: Int, newTitle: String) {
-        _sessions.value.getOrNull(index)?.rename(newTitle)
+        val session = synchronized(lock) { _sessions.value.getOrNull(index) }
+        session?.rename(newTitle)
     }
 
     fun closeSession(index: Int, context: Context) {
-        val list = _sessions.value.toMutableList()
-        if (index !in list.indices) return
-        list[index].close()
-        list.removeAt(index)
-        if (list.isEmpty()) {
-            _sessions.value = emptyList()
-            createNewSession(context)
-        } else {
-            _sessions.value = list
-            _activeIndex.value = _activeIndex.value.coerceIn(0, list.lastIndex)
+        var shouldCreateReplacement = false
+        synchronized(lock) {
+            val list = _sessions.value.toMutableList()
+            if (index !in list.indices) return
+            val removed = list.removeAt(index)
+            removed.close()
+            if (list.isEmpty()) {
+                _sessions.value = emptyList()
+                _activeIndex.value = 0
+                shouldCreateReplacement = true
+            } else {
+                _sessions.value = list
+                _activeIndex.value = _activeIndex.value.coerceIn(0, list.lastIndex)
+            }
         }
+        if (shouldCreateReplacement) createNewSession(context)
     }
 
     /**
@@ -106,21 +118,25 @@ object SessionManager {
      * one is started, preserving the position in the tab bar.
      */
     fun restartSession(index: Int, context: Context) {
-        val list = _sessions.value.toMutableList()
-        if (index !in list.indices) return
-        val old = list[index]
-        val manager = envManager ?: old.let { LinuxEnvironmentManager(context.applicationContext).also { m -> envManager = m } }
-        old.close()
+        val session: TerminalSession
+        synchronized(lock) {
+            val list = _sessions.value.toMutableList()
+            if (index !in list.indices) return
+            val old = list[index]
+            val manager = envManager ?: LinuxEnvironmentManager(context.applicationContext).also { envManager = it }
+            old.close()
 
-        val session = TerminalSession(
-            id = UUID.randomUUID().toString(),
-            initialTitle = "bash ${counter++}",
-            envManager = manager
-        )
-        session.start(serviceScope)
-        list[index] = session
-        _sessions.value = list
-        _activeIndex.value = index
+            session = TerminalSession(
+                id = UUID.randomUUID().toString(),
+                initialTitle = "bash ${counter++}",
+                envManager = manager
+            )
+            session.onRestartRequested = { restartSessionById(session.id, context) }
+            session.start(serviceScope)
+            list[index] = session
+            _sessions.value = list
+            _activeIndex.value = index.coerceIn(0, list.lastIndex)
+        }
 
         startupCommand?.takeIf { it.isNotBlank() }?.let { cmd ->
             serviceScope.launch {
@@ -130,43 +146,67 @@ object SessionManager {
         }
     }
 
-    fun activeSession(): TerminalSession? = _sessions.value.getOrNull(_activeIndex.value)
+    fun restartSessionById(id: String, context: Context) {
+        val idx = synchronized(lock) { _sessions.value.indexOfFirst { it.id == id } }
+        if (idx >= 0) restartSession(idx, context)
+    }
+
+    fun activeSession(): TerminalSession? = synchronized(lock) {
+        val list = _sessions.value
+        val idx = _activeIndex.value.coerceIn(0, (list.lastIndex).coerceAtLeast(0))
+        list.getOrNull(idx)
+    }
 
     /** True when the indexed session exists and its shell process has exited. */
-    fun isSessionExited(index: Int): Boolean = _sessions.value.getOrNull(index)?.isRunning?.value == false
+    fun isSessionExited(index: Int): Boolean = synchronized(lock) { _sessions.value.getOrNull(index)?.isRunning?.value == false }
 
     /**
      * Returns an existing session whose title matches [title], or creates a new one with it.
      * The returned session is selected as active.
      */
     fun getOrCreateNamedSession(title: String, context: Context): TerminalSession {
-        val existingIndex = _sessions.value.indexOfFirst { it.title.value == title }
-        if (existingIndex >= 0) {
-            _activeIndex.value = existingIndex
-            return _sessions.value[existingIndex]
+        var existing: TerminalSession? = null
+        var created: TerminalSession? = null
+        synchronized(lock) {
+            val list = _sessions.value
+            val existingIndex = list.indexOfFirst { it.title.value == title }
+            if (existingIndex >= 0) {
+                _activeIndex.value = existingIndex
+                existing = list[existingIndex]
+            } else {
+                val manager = envManager ?: LinuxEnvironmentManager(context.applicationContext).also { envManager = it }
+                val session = TerminalSession(
+                    id = UUID.randomUUID().toString(),
+                    initialTitle = title,
+                    envManager = manager
+                )
+                session.onRestartRequested = { restartSessionById(session.id, context) }
+                session.start(serviceScope)
+                val updated = list + session
+                _sessions.value = updated
+                _activeIndex.value = updated.lastIndex
+                created = session
+            }
         }
-        val manager = envManager ?: LinuxEnvironmentManager(context.applicationContext).also { envManager = it }
-        val session = TerminalSession(
-            id = UUID.randomUUID().toString(),
-            initialTitle = title,
-            envManager = manager
-        )
-        session.start(serviceScope)
-        val updated = _sessions.value + session
-        _sessions.value = updated
-        _activeIndex.value = updated.lastIndex
-
-        startupCommand?.takeIf { it.isNotBlank() }?.let { cmd ->
-            serviceScope.launch {
-                delay(1200)
-                if (session.isRunning.value) session.write("$cmd\n")
+        val session = existing ?: created!!
+        if (created != null) {
+            startupCommand?.takeIf { it.isNotBlank() }?.let { cmd ->
+                serviceScope.launch {
+                    delay(1200)
+                    if (session.isRunning.value) session.write("$cmd\n")
+                }
             }
         }
         return session
     }
 
     fun closeAll() {
-        _sessions.value.forEach { it.close() }
-        _sessions.value = emptyList()
+        val toClose = synchronized(lock) {
+            val list = _sessions.value
+            _sessions.value = emptyList()
+            _activeIndex.value = 0
+            list
+        }
+        toClose.forEach { runCatching { it.close() } }
     }
 }

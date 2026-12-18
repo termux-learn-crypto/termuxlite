@@ -100,6 +100,8 @@ class TerminalScreenBuffer(
 
         primaryGrid = resizeGrid(primaryGrid, newRows, newCols)
         altGrid = resizeGrid(altGrid, newRows, newCols)
+        // Scrollback lines are intentionally kept at their original width so
+        // temporary/transient width shrinks do not destroy off-screen content.
         rows = newRows
         cols = newCols
         scrollTop = 0
@@ -112,12 +114,28 @@ class TerminalScreenBuffer(
         val next = createGrid(newRows, newCols)
         val copyR = minOf(old.size, newRows)
         for (r in 0 until copyR) {
-            val copyC = minOf(old[r].size, newCols)
-            for (c in 0 until copyC) {
-                next[r][c] = old[r][c].copy()
+            val src = old[r]
+            val keepWidth = if (newCols < src.size && hasNonBlankBeyond(src, newCols)) src.size else newCols
+            val row = if (keepWidth == newCols) {
+                next[r]
+            } else {
+                Array(keepWidth) { c -> if (c < newCols) next[r][c] else TerminalCell() }
             }
+            val copyC = minOf(src.size, row.size)
+            for (c in 0 until copyC) {
+                row[c] = src[c].copy()
+            }
+            next[r] = row
         }
         return next
+    }
+
+    private fun hasNonBlankBeyond(row: Array<TerminalCell>, colsLimit: Int): Boolean {
+        for (c in colsLimit until row.size) {
+            val cell = row[c]
+            if (cell.char != ' ' || cell.style != TerminalStyle()) return true
+        }
+        return false
     }
 
     fun putChar(ch: Char, style: TerminalStyle) {

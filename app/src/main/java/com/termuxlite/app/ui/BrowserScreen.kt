@@ -29,7 +29,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -63,6 +65,25 @@ fun BrowserScreen(viewModel: TerminalViewModel) {
         urlText = normalized
         viewModel.setBrowserUrl(normalized)
         webView?.loadUrl(normalized)
+    }
+
+    BackHandler {
+        val wv = webView
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            viewModel.navigate(AppDestination.TERMINAL)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            webView?.apply {
+                stopLoading()
+                destroy()
+            }
+            webView = null
+        }
     }
 
     Column(
@@ -149,6 +170,11 @@ fun BrowserScreen(viewModel: TerminalViewModel) {
                 }
             },
             update = { webView = it },
+            onRelease = { wv ->
+                wv.stopLoading()
+                wv.destroy()
+                if (webView === wv) webView = null
+            },
             modifier = Modifier.fillMaxSize()
         )
     }
