@@ -84,8 +84,13 @@ class TerminalSession(
         _isRunning.value = true
 
         synchronized(emulator) {
-            val modeLabel = if (spec.isLinuxProot) "Debian ARM64 (PRoot)" else "Android Shell Fallback (PRoot/Bootstrap pending)"
-            emulator.processText("\u001B[1;36mTermuxLite\u001B[0m — $modeLabel\r\n")
+            val modeLabel = if (spec.isLinuxProot) {
+                val distro = runCatching { envManager.getInstalledDistro() }.getOrNull()
+                distro?.bannerName ?: "Debian ARM64 (PRoot)"
+            } else {
+                "Android Shell Fallback (PRoot/Bootstrap pending)"
+            }
+            emulator.processText("\u001B[1;36mKaliRootless\u001B[0m — $modeLabel\r\n")
         }
         _renderRevision.value++
 
@@ -143,6 +148,7 @@ class TerminalSession(
             _isRunning.value = false
             synchronized(emulator) {
                 emulator.processText("\r\n\u001B[33m[Process exited with code $exitCode]\u001B[0m\r\n")
+                emulator.processText("\u001B[90mPress Enter to restart session...\u001B[0m\r\n")
             }
             _renderRevision.value++
         }

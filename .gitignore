@@ -1,20 +1,21 @@
 *.iml
-.gradle
+.gradle/
 /local.properties
 /.idea/
 .DS_Store
-/build
-/app/build
-/captures
-.externalNativeBuild
-.cxx
+/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+app/build/
 *.apk
-*.ap_
 *.aab
-
-# Signing material and secrets — never commit these
 *.jks
 *.keystore
+*.log
+
+# Signing material and secrets — never commit these
+*.ap_
 *.p12
 *.pfx
 *.pem

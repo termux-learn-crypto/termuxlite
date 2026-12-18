@@ -84,10 +84,16 @@ class Vt100Emulator(
                 state = State.NORMAL
             }
             'c' -> {
+                // RIS / full reset.
                 currentStyle = TerminalStyle()
                 buffer.clearScreen(2)
                 buffer.cursorRow = 0
                 buffer.cursorCol = 0
+                buffer.bracketedPasteMode = false
+                buffer.mouseTrackingEnabled = false
+                buffer.cursorVisible = true
+                buffer.scrollTop = 0
+                buffer.scrollBottom = buffer.rows - 1
                 state = State.NORMAL
             }
             else -> state = State.NORMAL
@@ -128,6 +134,7 @@ class Vt100Emulator(
     }
 
     private fun dispatchCsi(rawParams: String, cmd: Char) {
+        if (rawParams.isNotEmpty() && rawParams[0] in charArrayOf('>', '<', '=', '!')) return
         val isPrivate = rawParams.startsWith("?")
         val cleanParams = if (isPrivate) rawParams.substring(1) else rawParams
         val params = if (cleanParams.isEmpty()) emptyList() else cleanParams.split(";").map { it.toIntOrNull() ?: 0 }
@@ -139,10 +146,14 @@ class Vt100Emulator(
                 'h' -> {
                     if (params.contains(1049) || params.contains(47)) buffer.setAlternateScreen(true)
                     if (params.contains(25)) buffer.cursorVisible = true
+                    if (params.any { it in listOf(1000, 1002, 1003, 1006) }) buffer.mouseTrackingEnabled = true
+                    if (params.contains(2004)) buffer.bracketedPasteMode = true
                 }
                 'l' -> {
                     if (params.contains(1049) || params.contains(47)) buffer.setAlternateScreen(false)
                     if (params.contains(25)) buffer.cursorVisible = false
+                    if (params.any { it in listOf(1000, 1002, 1003, 1006) }) buffer.mouseTrackingEnabled = false
+                    if (params.contains(2004)) buffer.bracketedPasteMode = false
                 }
             }
             return
@@ -153,7 +164,20 @@ class Vt100Emulator(
             'B' -> buffer.cursorRow = (buffer.cursorRow + p(0)).coerceAtMost(buffer.rows - 1)
             'C' -> buffer.cursorCol = (buffer.cursorCol + p(0)).coerceAtMost(buffer.cols - 1)
             'D' -> buffer.cursorCol = (buffer.cursorCol - p(0)).coerceAtLeast(0)
+            'E' -> {
+                buffer.cursorRow = (buffer.cursorRow + p(0)).coerceAtMost(buffer.rows - 1)
+                buffer.cursorCol = 0
+            }
+            'F' -> {
+                buffer.cursorRow = (buffer.cursorRow - p(0)).coerceAtLeast(0)
+                buffer.cursorCol = 0
+            }
             'G' -> buffer.cursorCol = (p(0) - 1).coerceIn(0, buffer.cols - 1)
+            'X' -> {
+                val row = buffer.activeGrid()[buffer.cursorRow]
+                val end = (buffer.cursorCol + p(0)).coerceAtMost(buffer.cols)
+                for (c in buffer.cursorCol until end) row[c] = TerminalCell()
+            }
             'd' -> buffer.cursorRow = (p(0) - 1).coerceIn(0, buffer.rows - 1)
             'H', 'f' -> {
                 buffer.cursorRow = (p(0) - 1).coerceIn(0, buffer.rows - 1)

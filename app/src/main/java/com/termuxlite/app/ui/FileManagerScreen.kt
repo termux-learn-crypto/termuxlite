@@ -4,32 +4,44 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NoteAdd
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -44,10 +56,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.termuxlite.app.storage.ProjectTemplate
 import com.termuxlite.app.viewmodel.AppDestination
 import com.termuxlite.app.viewmodel.TerminalViewModel
 import java.io.File
 
+private val scriptExtensions = setOf("py", "sh", "bash", "js", "ts", "rb", "pl", "php", "c", "cpp", "cc", "cxx", "go", "rs", "java", "html", "htm")
+private val codeExtensions = scriptExtensions + setOf("txt", "md", "json", "yml", "yaml", "xml", "css", "ini", "conf", "toml", "csv", "log", "kt", "java")
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FileManagerScreen(
     viewModel: TerminalViewModel,
@@ -62,12 +79,27 @@ fun FileManagerScreen(
     var showHidden by remember { mutableStateOf(true) }
     var refreshTick by remember { mutableStateOf(0) }
 
+    // Allow other screens to open Files/Editor in a specific path.
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        val requested = viewModel.consumeFileManagerStartPath() ?: return@LaunchedEffect
+        val mapped = when {
+            requested == "/home/termuxlite" -> viewModel.envManager.homeDir
+            requested.startsWith("/home/termuxlite/") -> {
+                val rel = requested.removePrefix("/home/termuxlite/")
+                java.io.File(viewModel.envManager.homeDir, rel)
+            }
+            else -> java.io.File(requested)
+        }
+        val target = if (mapped.exists() && mapped.isDirectory) mapped else mapped.parentFile
+        if (target != null && target.exists() && target.isDirectory) {
+            currentDir = target
+        }
+    }
+
     fun isProtected(file: File): Boolean {
-        // Critical Linux config files inside homeDir
         val criticalFiles = listOf(".bashrc", ".bash_profile", ".bash_history")
         val isCriticalConfig = file.parentFile == viewModel.envManager.homeDir &&
             file.name in criticalFiles
-        // Protected directories
         val isProtectedDir = file == viewModel.envManager.homeDir ||
             file == viewModel.envManager.usrDir ||
             file == viewModel.envManager.tmpDir ||
@@ -76,12 +108,20 @@ fun FileManagerScreen(
         return isCriticalConfig || isProtectedDir
     }
 
-    var clipboardFile by remember { mutableStateOf<Pair<File, Boolean>?>(null) } // file, isMove
+    var clipboardFile by remember { mutableStateOf<Pair<File, Boolean>?>(null) }
     var createDialogType by remember { mutableStateOf<String?>(null) }
     var newItemName by remember { mutableStateOf("") }
     var renameTarget by remember { mutableStateOf<File?>(null) }
     var renameInput by remember { mutableStateOf("") }
     var previewTarget by remember { mutableStateOf<File?>(null) }
+    var showGitPanel by remember { mutableStateOf(false) }
+    var showProjectDialog by remember { mutableStateOf(false) }
+    var projectName by remember { mutableStateOf("") }
+    var projectTemplate by remember { mutableStateOf(ProjectTemplate.PYTHON) }
+    var showBackupDialog by remember { mutableStateOf(false) }
+    var backupName by remember { mutableStateOf("termuxlite-backup-${System.currentTimeMillis() / 1000}.zip") }
+    var showRestoreDialog by remember { mutableStateOf(false) }
+    var gitCommitMessage by remember { mutableStateOf("") }
 
     val entries = remember(currentDir, showHidden, refreshTick) {
         val raw = currentDir.listFiles()?.toList().orEmpty()
@@ -89,12 +129,17 @@ fun FileManagerScreen(
             .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() })
     }
 
+    fun openEditor(file: File) {
+        viewModel.openFileInEditor(file)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(theme.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
     ) {
-        // Header bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -116,6 +161,27 @@ fun FileManagerScreen(
                     tint = theme.foreground
                 )
             }
+            IconButton(onClick = { showProjectDialog = true; projectName = "" }) {
+                Icon(Icons.Default.Archive, contentDescription = "New Project", tint = theme.accent)
+            }
+            IconButton(onClick = { showGitPanel = true }) {
+                Icon(Icons.Default.AccountTree, contentDescription = "Git", tint = theme.accent)
+            }
+            IconButton(onClick = { showBackupDialog = true }) {
+                Icon(Icons.Default.UploadFile, contentDescription = "Backup", tint = theme.accent)
+            }
+            IconButton(onClick = { showRestoreDialog = true }) {
+                Icon(Icons.Default.Restore, contentDescription = "Restore", tint = theme.accent)
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(theme.surface)
+                .padding(horizontal = 8.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             IconButton(onClick = { createDialogType = "folder"; newItemName = "" }) {
                 Icon(Icons.Default.CreateNewFolder, contentDescription = "New Folder", tint = theme.foreground)
             }
@@ -124,6 +190,15 @@ fun FileManagerScreen(
             }
             IconButton(onClick = { onRequestImportFile(currentDir) }) {
                 Icon(Icons.Default.UploadFile, contentDescription = "Import from Android", tint = theme.accent)
+            }
+            TextButton(onClick = { currentDir = viewModel.envManager.homeDir }) {
+                Text("Home", color = theme.accent, fontSize = 11.sp)
+            }
+            TextButton(onClick = {
+                val shared = File("/sdcard")
+                if (shared.exists() && shared.canRead()) currentDir = shared
+            }) {
+                Text("SD Card", color = theme.accent, fontSize = 11.sp)
             }
         }
 
@@ -187,7 +262,9 @@ fun FileManagerScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
-                            if (file.isDirectory) currentDir = file else previewTarget = file
+                            if (file.isDirectory) currentDir = file
+                            else if (file.extension.lowercase() in codeExtensions) openEditor(file)
+                            else previewTarget = file
                         }
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -218,10 +295,27 @@ fun FileManagerScreen(
                     }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                         if (!file.isDirectory) {
+                            DropdownMenuItem(
+                                text = { Text("Code Editor") },
+                                leadingIcon = { Icon(Icons.Default.Code, contentDescription = null) },
+                                onClick = { menuOpen = false; openEditor(file) }
+                            )
+                            if (file.extension.lowercase() in scriptExtensions) {
+                                DropdownMenuItem(
+                                    text = { Text("Run File") },
+                                    leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null) },
+                                    onClick = { menuOpen = false; viewModel.runCodeFile(file) }
+                                )
+                            }
                             DropdownMenuItem(text = { Text("View Text") }, onClick = { menuOpen = false; previewTarget = file })
                             DropdownMenuItem(text = { Text("Open in Nano") }, onClick = { menuOpen = false; viewModel.openInEditor("nano", file) })
                             DropdownMenuItem(text = { Text("Open in Vim") }, onClick = { menuOpen = false; viewModel.openInEditor("vim", file) })
                             DropdownMenuItem(text = { Text("Export to Android") }, onClick = { menuOpen = false; onRequestExportFile(file) })
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("Git panel here") },
+                                onClick = { menuOpen = false; currentDir = file; showGitPanel = true }
+                            )
                         }
                         DropdownMenuItem(
                             text = { Text("Copy") },
@@ -253,6 +347,7 @@ fun FileManagerScreen(
         }
     }
 
+    // ---- Create file / folder dialog --------------------------------------
     createDialogType?.let { type ->
         AlertDialog(
             onDismissRequest = { createDialogType = null },
@@ -275,6 +370,7 @@ fun FileManagerScreen(
         )
     }
 
+    // ---- Rename dialog ----------------------------------------------------
     renameTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { renameTarget = null },
@@ -296,6 +392,7 @@ fun FileManagerScreen(
         )
     }
 
+    // ---- File preview -----------------------------------------------------
     previewTarget?.let { file ->
         val content = remember(file) {
             runCatching {
@@ -312,11 +409,187 @@ fun FileManagerScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { previewTarget = null; viewModel.openInEditor("nano", file) }) { Text("Edit in Nano") }
+                TextButton(onClick = { previewTarget = null; openEditor(file) }) { Text("Edit in Code Editor") }
             },
             dismissButton = {
-                TextButton(onClick = { previewTarget = null }) { Text("Close") }
+                TextButton(onClick = { previewTarget = null; viewModel.openInEditor("nano", file) }) { Text("Nano") }
             }
+        )
+    }
+
+    // ---- New project dialog -----------------------------------------------
+    if (showProjectDialog) {
+        AlertDialog(
+            onDismissRequest = { showProjectDialog = false },
+            title = { Text("New Project") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = projectName,
+                        onValueChange = { projectName = it },
+                        singleLine = true,
+                        label = { Text("Project name") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ProjectTemplate.entries.forEach { template ->
+                            FilterChip(
+                                selected = template == projectTemplate,
+                                onClick = { projectTemplate = template },
+                                label = { Text(template.label, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    Text(
+                        projectTemplate.description,
+                        color = theme.foreground.copy(alpha = 0.7f),
+                        fontSize = 11.sp
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (projectName.isNotBlank()) {
+                        viewModel.createProject(projectTemplate, currentDir, projectName)
+                        refreshTick++
+                    }
+                    showProjectDialog = false
+                }) { Text("Create") }
+            },
+            dismissButton = { TextButton(onClick = { showProjectDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    // ---- Git quick panel ---------------------------------------------------
+    if (showGitPanel) {
+        AlertDialog(
+            onDismissRequest = { showGitPanel = false },
+            title = { Text("Git — ${currentDir.name}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        viewModel.toShellPath(currentDir),
+                        color = theme.foreground.copy(alpha = 0.7f),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp
+                    )
+                    Text(
+                        "Commands run in the active shell and output appears in the terminal.",
+                        color = theme.foreground.copy(alpha = 0.75f),
+                        fontSize = 11.sp
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("status" to "Status", "diff" to "Diff", "log --oneline -15" to "Log",
+                            "pull" to "Pull", "push" to "Push").forEach { (cmd, label) ->
+                            FilterChip(
+                                selected = false,
+                                onClick = {
+                                    viewModel.runGitCommand(currentDir, cmd)
+                                    showGitPanel = false
+                                },
+                                label = { Text(label, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = gitCommitMessage,
+                        onValueChange = { gitCommitMessage = it },
+                        singleLine = true,
+                        label = { Text("Commit message") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = {
+                            val msg = gitCommitMessage.replace("'", "'\\''")
+                            viewModel.runGitCommand(currentDir, "add -A && git commit -m '$msg'")
+                            showGitPanel = false
+                        },
+                        enabled = gitCommitMessage.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(containerColor = theme.accent)
+                    ) { Text("Commit all changes", color = theme.background) }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showGitPanel = false }) { Text("Close") } },
+            dismissButton = null
+        )
+    }
+
+    // ---- Backup dialog -----------------------------------------------------
+    if (showBackupDialog) {
+        AlertDialog(
+            onDismissRequest = { showBackupDialog = false },
+            title = { Text("Backup home directory") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = backupName,
+                        onValueChange = { backupName = it },
+                        singleLine = true,
+                        label = { Text("Archive name") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        "Saved into ${viewModel.envManager.homeDir.name}/backups and offered for export.",
+                        color = theme.foreground.copy(alpha = 0.7f),
+                        fontSize = 11.sp
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val fileName = backupName.trim().ifEmpty { "termuxlite-backup.zip" }
+                        .let { if (it.endsWith(".zip")) it else "$it.zip" }
+                    val dest = File(File(viewModel.envManager.homeDir, "backups"), fileName)
+                    viewModel.createBackup(dest).onSuccess { onRequestExportFile(it) }
+                    showBackupDialog = false
+                    refreshTick++
+                }) { Text("Backup") }
+            },
+            dismissButton = { TextButton(onClick = { showBackupDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    // ---- Restore dialog ----------------------------------------------------
+    if (showRestoreDialog) {
+        val archives = remember(refreshTick, showRestoreDialog) {
+            val dirs = listOf(File(viewModel.envManager.homeDir, "backups"), currentDir)
+            dirs.flatMap { d -> d.listFiles()?.filter { it.isFile && it.extension.lowercase() == "zip" }.orEmpty() }
+                .distinctBy { it.absolutePath }
+        }
+        AlertDialog(
+            onDismissRequest = { showRestoreDialog = false },
+            title = { Text("Restore backup") },
+            text = {
+                if (archives.isEmpty()) {
+                    Text("No .zip backups found in this folder or in ~/backups.", color = theme.foreground.copy(alpha = 0.8f), fontSize = 12.sp)
+                } else {
+                    Column(
+                        modifier = Modifier.height(260.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        archives.forEach { zip ->
+                            Surface(
+                                color = theme.surface,
+                                shape = androidx.compose.foundation.shape.RoundedCornerShape(6.dp),
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    viewModel.restoreBackup(zip)
+                                    refreshTick++
+                                    showRestoreDialog = false
+                                }
+                            ) {
+                                Text(
+                                    zip.name,
+                                    color = theme.foreground,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showRestoreDialog = false }) { Text("Close") } }
         )
     }
 }

@@ -1,6 +1,7 @@
 package com.termuxlite.app.linux
 
 import android.content.Context
+import com.termuxlite.app.service.TerminalService
 import java.io.File
 
 data class LinuxEnvironmentStatus(
@@ -17,6 +18,8 @@ data class LinuxEnvironmentStatus(
 
 class LinuxEnvironmentManager(private val context: Context) {
 
+    private val prefs = context.getSharedPreferences("termuxlite_prefs", Context.MODE_PRIVATE)
+
     // Required Linux environment directories under /data/data/com.termuxlite.app/files/
     val filesDir: File = context.filesDir
     val usrDir: File = File(filesDir, "usr")
@@ -26,10 +29,67 @@ class LinuxEnvironmentManager(private val context: Context) {
     val rootfsDir: File = File(usrDir, "var/lib/rootfs/debian-arm64")
     val bootstrapMarker: File = File(varDir, ".debian_bootstrap_complete")
     val nativeLibDir: File = File(context.applicationInfo.nativeLibraryDir)
+    val binDir: File = File(homeDir, "bin")
+
+    fun getInstalledDistro(): DistroType {
+        // Prefer marker content (source of truth for installed rootfs), fall back to pref.
+        val fromMarker = runCatching {
+            if (bootstrapMarker.exists()) {
+                val line = bootstrapMarker.readLines().firstOrNull { it.startsWith("distro=") }
+                line?.substringAfter("distro=")?.trim()
+            } else null
+        }.getOrNull()
+        return DistroType.fromKey(fromMarker ?: prefs.getString("linux_distro", DistroType.DEBIAN_BOOKWORM.key))
+    }
 
     fun ensureBaseDirectories() {
-        listOf(usrDir, homeDir, tmpDir, varDir, rootfsDir, File(usrDir, "bin")).forEach { dir ->
+        listOf(usrDir, homeDir, tmpDir, varDir, rootfsDir, File(usrDir, "bin"), binDir).forEach { dir ->
             if (!dir.exists()) dir.mkdirs()
+        }
+        installBridgeScripts()
+        ensureBridgePathInBashrc()
+    }
+
+    /**
+     * Older bootstraps reset PATH in ~/.bashrc, which hides the bridge helpers in
+     * ~/bin. Append a one-time guard so `clip`, `toast`, ... stay reachable.
+     */
+    private fun ensureBridgePathInBashrc() {
+        val bashrc = File(homeDir, ".bashrc")
+        if (!bashrc.exists()) return
+        val marker = "# termuxlite-bridge-path"
+        val content = runCatching { bashrc.readText() }.getOrNull() ?: return
+        if (content.contains(marker)) return
+        runCatching {
+            bashrc.appendText(
+                "\n$marker\n" +
+                    "export PATH=/home/termuxlite/bin:\$PATH\n" +
+                    "export TERMUXLITE_BRIDGE_PORT=\${TERMUXLITE_BRIDGE_PORT:-${TerminalService.BRIDGE_PORT}}\n"
+            )
+        }
+    }
+
+    /**
+     * Installs the TermuxLite bridge helper scripts into ~/bin so they are available
+     * as `clip`, `openurl`, `toast`, `battery`, `vibrate`, `notify`, `share` and
+     * `termux-setup-storage` inside the Debian environment.
+     */
+    private fun installBridgeScripts() {
+        val assetNames = runCatching { context.assets.list("scripts")?.toList() }.getOrNull() ?: return
+        assetNames.filter { it.endsWith(".py") }.forEach { assetName ->
+            // `_common.py` is a shared module imported by the other helpers, so keep its
+            // .py extension. Every other asset becomes an extensionless command in ~/bin.
+            val commandName = if (assetName == "_common.py") assetName else assetName.removeSuffix(".py")
+            val target = File(binDir, commandName)
+            val content = runCatching {
+                context.assets.open("scripts/$assetName").bufferedReader().use { it.readText() }
+            }.getOrNull() ?: return@forEach
+            if (!target.exists() || target.readText() != content) {
+                runCatching {
+                    target.writeText(content)
+                    target.setExecutable(true)
+                }
+            }
         }
     }
 
@@ -39,7 +99,6 @@ class LinuxEnvironmentManager(private val context: Context) {
 
     fun findProotBinary(): File? {
         // Primary: APK nativeLibraryDir (W^X / SELinux executable on Android 10+)
-        val nativeLibDir = File(context.applicationInfo.nativeLibraryDir)
         val bundledProot = File(nativeLibDir, "libproot.so")
         if (bundledProot.exists() && bundledProot.canExecute()) {
             return bundledProot
@@ -76,25 +135,33 @@ class LinuxEnvironmentManager(private val context: Context) {
         val proot = findProotBinary()
         val bashInRootfs = File(rootfsDir, "bin/bash")
 
+        // Expose Android shared storage inside the Linux environment when available.
+        val sharedStorage = File("/sdcard")
+
         if (proot != null && isBootstrapped() && bashInRootfs.exists()) {
-            val args = arrayOf(
-                proot.absolutePath,
-                "--link2symlink",
-                "-0",
-                "-r", rootfsDir.absolutePath,
-                "-b", "/dev",
-                "-b", "/proc",
-                "-b", "/sys",
-                "-b", "${homeDir.absolutePath}:/home/termuxlite",
-                "-b", "${tmpDir.absolutePath}:/tmp",
-                "-w", "/home/termuxlite",
-                "/bin/bash", "-l"
-            )
+            val args = buildList {
+                add(proot.absolutePath)
+                add("-0")
+                add("--link2symlink")
+                add("-r"); add(rootfsDir.absolutePath)
+                add("-b"); add("/dev")
+                add("-b"); add("/proc")
+                add("-b"); add("/sys")
+                add("-b"); add("${homeDir.absolutePath}:/home/termuxlite")
+                add("-b"); add("${tmpDir.absolutePath}:/tmp")
+                if (sharedStorage.exists() && sharedStorage.canRead()) {
+                    add("-b"); add("/sdcard:/sdcard")
+                }
+                add("-w"); add("/home/termuxlite")
+                add("/bin/bash"); add("-l")
+            }.toTypedArray()
+
             val env = arrayOf(
                 "TERM=xterm-256color",
                 "COLORTERM=truecolor",
                 "HOME=/home/termuxlite",
                 "USER=root",
+                "LOGNAME=root",
                 "SHELL=/bin/bash",
                 "LANG=C.UTF-8",
                 "LC_ALL=C.UTF-8",
@@ -105,8 +172,10 @@ class LinuxEnvironmentManager(private val context: Context) {
                 "PROOT_LOADER=${nativeLibDir.absolutePath}/libproot_loader.so",
                 "PROOT_LOADER_32=${nativeLibDir.absolutePath}/libproot_loader32.so",
                 "LD_LIBRARY_PATH=${nativeLibDir.absolutePath}",
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                "DEBIAN_FRONTEND=noninteractive"
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/termuxlite/.local/bin:/home/termuxlite/bin",
+                "DEBIAN_FRONTEND=noninteractive",
+                "TERMUXLITE_BRIDGE_PORT=${TerminalService.BRIDGE_PORT}",
+                "TERMUXLITE_HOME=/home/termuxlite"
             )
             return ShellLaunchSpec(
                 execPath = proot.absolutePath,
@@ -125,9 +194,11 @@ class LinuxEnvironmentManager(private val context: Context) {
             "HOME=${homeDir.absolutePath}",
             "TMPDIR=${tmpDir.absolutePath}",
             "PREFIX=${usrDir.absolutePath}",
-            "PATH=${usrDir.absolutePath}/bin:/system/bin:/system/xbin:/vendor/bin",
+            "PATH=${binDir.absolutePath}:${usrDir.absolutePath}/bin:/system/bin:/system/xbin:/vendor/bin",
             "LANG=C.UTF-8",
-            "PS1=termuxlite:\\w\\\$ "
+            "PS1=termuxlite:\\w\\\$ ",
+            "TERMUXLITE_BRIDGE_PORT=${TerminalService.BRIDGE_PORT}",
+            "TERMUXLITE_HOME=${homeDir.absolutePath}"
         )
         return ShellLaunchSpec(
             execPath = sh,

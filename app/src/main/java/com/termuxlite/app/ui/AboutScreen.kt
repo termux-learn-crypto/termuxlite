@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Icon
@@ -33,6 +34,7 @@ fun AboutScreen(viewModel: TerminalViewModel) {
         modifier = Modifier
             .fillMaxSize()
             .background(theme.background)
+            .statusBarsPadding()
     ) {
         Row(
             modifier = Modifier
@@ -44,11 +46,11 @@ fun AboutScreen(viewModel: TerminalViewModel) {
             IconButton(onClick = { viewModel.navigate(AppDestination.TERMINAL) }) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = theme.foreground)
             }
-            Text("About TermuxLite", color = theme.accent, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text("About KaliRootless", color = theme.accent, fontWeight = FontWeight.Bold, fontSize = 18.sp)
         }
 
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("TermuxLite v2.0.0", color = theme.accent, fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            Text("KaliRootless v2.0.0", color = theme.accent, fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
             Text(
                 "A Kotlin + Jetpack Compose + Native C++ PTY (forkpty) Android terminal emulator with PRoot-based Debian ARM64 userspace.",
                 color = theme.foreground,

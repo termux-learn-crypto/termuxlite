@@ -42,6 +42,20 @@ class TerminalScreenBuffer(
     var cursorVisible = true
     var scrollTop = 0
     var scrollBottom = rows - 1
+    var mouseTrackingEnabled = false
+    var bracketedPasteMode = false
+
+    /** Number of oldest scrollback rows evicted; lets views shift absolute selections. */
+    var scrollbackTrimmedRows: Long = 0
+        private set
+
+    /** Incremented when scrollback is wiped; selections must be dropped. */
+    var scrollbackResetCount: Int = 0
+        private set
+
+    /** Incremented on primary/alt screen switches; absolute rows are not comparable. */
+    var alternateScreenChanges: Int = 0
+        private set
 
     private var savedCursorRow = 0
     private var savedCursorCol = 0
@@ -56,6 +70,7 @@ class TerminalScreenBuffer(
     fun setAlternateScreen(enabled: Boolean) {
         if (enabled == usingAltScreen) return
         usingAltScreen = enabled
+        alternateScreenChanges++
         if (enabled) {
             altGrid = createGrid(rows, cols)
             savedCursorRow = cursorRow
@@ -63,6 +78,7 @@ class TerminalScreenBuffer(
             cursorRow = 0
             cursorCol = 0
         } else {
+            mouseTrackingEnabled = false
             cursorRow = savedCursorRow.coerceIn(0, rows - 1)
             cursorCol = savedCursorCol.coerceIn(0, cols - 1)
         }
@@ -137,6 +153,7 @@ class TerminalScreenBuffer(
             if (!usingAltScreen && scrollTop == 0) {
                 if (scrollback.size >= maxScrollback) {
                     scrollback.removeFirst()
+                    scrollbackTrimmedRows++
                 }
                 scrollback.addLast(grid[0].map { it.copy() }.toTypedArray())
             }
@@ -174,7 +191,10 @@ class TerminalScreenBuffer(
                 clearLine(1)
             }
             2, 3 -> {
-                if (mode == 3 && !usingAltScreen) scrollback.clear()
+                if (mode == 3 && !usingAltScreen) {
+                    scrollback.clear()
+                    scrollbackResetCount++
+                }
                 for (r in 0 until rows) {
                     grid[r] = Array(cols) { TerminalCell() }
                 }
@@ -332,10 +352,12 @@ class TerminalScreenBuffer(
         return allRows.indices.mapIndexed { rowIdx, _ ->
             val builder = AnnotatedString.Builder()
             val row = allRows[rowIdx]
+            val lastNonSpace = row.indexOfLast { it.char != ' ' }
+            val lastStyled = row.indexOfLast { it.char != ' ' || it.style.bgColor != TerminalStyle.DEFAULT_BG }
             val trimmedLen = if (rowIdx == cursorAbsoluteRow) {
-                maxOf(cursorCol + 1, row.indexOfLast { it.char != ' ' } + 1).coerceAtMost(cols)
+                maxOf(cursorCol + 1, lastNonSpace + 1, lastStyled + 1).coerceAtMost(cols)
             } else {
-                (row.indexOfLast { it.char != ' ' } + 1).coerceAtLeast(0)
+                maxOf(lastNonSpace + 1, lastStyled + 1).coerceAtLeast(0)
             }
             val rowText = if (trimmedLen > 0) String(CharArray(trimmedLen) { row[it].char }) else ""
             val matchStart = if (queryLower.isNotEmpty()) rowText.lowercase().indexOf(queryLower) else -1
