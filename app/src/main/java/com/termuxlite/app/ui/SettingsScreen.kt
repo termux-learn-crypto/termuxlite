@@ -52,6 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -388,6 +389,15 @@ fun SettingsScreen(viewModel: TerminalViewModel) {
                     if (updateInfo?.isUpdateAvailable == true && !notes.isNullOrBlank()) {
                         Text(notes, color = theme.foreground.copy(alpha = 0.72f), fontSize = 11.sp)
                     }
+                    val expectedSha = updateInfo?.sha256
+                    if (updateInfo?.isUpdateAvailable == true) {
+                        Text(
+                            if (!expectedSha.isNullOrBlank()) "Expected SHA-256: $expectedSha" else "Expected SHA-256: unavailable (verify manually before install)",
+                            color = if (!expectedSha.isNullOrBlank()) theme.foreground.copy(alpha = 0.85f) else Color(0xFFFFB74D),
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
@@ -405,9 +415,19 @@ fun SettingsScreen(viewModel: TerminalViewModel) {
                             colors = ButtonDefaults.buttonColors(containerColor = theme.accent)
                         ) { Text(if (updateChecking) "Checking..." else "Check for Updates", color = theme.background) }
                         if (updateInfo?.isUpdateAvailable == true) {
+                            if (!expectedSha.isNullOrBlank()) {
+                                TextButton(onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("Update SHA-256", expectedSha))
+                                    updateStatus = "SHA-256 copied"
+                                }) { Text("Copy SHA-256", color = theme.accent) }
+                            }
                             TextButton(onClick = {
                                 val url = updateInfo?.downloadUrl ?: updateInfo?.releaseUrl
                                 if (!url.isNullOrBlank()) {
+                                    // In-app download+install is intentionally not wired here because
+                                    // REQUEST_INSTALL_PACKAGES/FileProvider install flow is not configured.
+                                    // SHA-256 is shown for manual verification before install.
                                     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
                                 }
                             }) { Text("Download Update", color = theme.accent) }

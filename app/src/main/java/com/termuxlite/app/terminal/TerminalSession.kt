@@ -59,8 +59,14 @@ class TerminalSession(
     private var lastRows: Int = 28
     private var lastCols: Int = 80
     @Volatile var onRestartRequested: (() -> Unit)? = null
-    // Single serialized producer lock to preserve strict PTY input ordering.
-    private val writeMutex = kotlinx.coroutines.sync.Mutex()
+
+    // Bounded overflow buffer for backpressure when the input channel is full.
+    // Guarded by overflowLock. No per-keystroke coroutine creation.
+    private val overflowLock = Any()
+    private val overflowQueue = ArrayDeque<ByteArray>()
+    private var overflowBytes: Int = 0
+    private var overflowDrainJob: Job? = null
+    private val maxOverflowBytes = 512 * 1024
 
     fun rename(newTitle: String) {
         if (newTitle.isNotBlank()) {
@@ -73,9 +79,18 @@ class TerminalSession(
         lastScope = scope
         lastRows = rows
         lastCols = cols
+        // New session process: never carry old queued input into a new PTY.
+        synchronized(overflowLock) {
+            overflowDrainJob?.cancel()
+            overflowDrainJob = null
+            clearOverflowLocked()
+        }
         // Recreate channel in case a previous start cycle closed it.
         if (writeChannel.isClosedForSend || writeChannel.isClosedForReceive) {
             writeChannel = createInputChannel()
+        } else {
+            // Drain any stale items left from a previous dead session.
+            while (writeChannel.tryReceive().isSuccess) { /* discard */ }
         }
 
         val spec = envManager.buildShellLaunchSpec()
@@ -192,31 +207,95 @@ class TerminalSession(
     }
 
     private fun enqueueWrite(bytes: ByteArray) {
-        if (bytes.isEmpty()) return
+        if (bytes.isEmpty() || !_isRunning.value || closed.get()) return
         val scope = lastScope ?: return
-        // Serialize all producers to preserve strict input order
-        // (prevents large-paste chunks interleaving with keyboard input).
-        scope.launch(Dispatchers.IO) {
-            writeMutex.lock()
+
+        // Split into safe chunks first.
+        val chunks = ArrayList<ByteArray>((bytes.size / 4096) + 1)
+        var offset = 0
+        while (offset < bytes.size) {
+            val end = minOf(offset + 4096, bytes.size)
+            chunks.add(bytes.copyOfRange(offset, end))
+            offset = end
+        }
+
+        synchronized(overflowLock) {
+            if (!_isRunning.value || writeChannel.isClosedForSend) return
+            val hasPendingOverflow = overflowQueue.isNotEmpty() || (overflowDrainJob?.isActive == true)
+            if (!hasPendingOverflow) {
+                // Fast path: try non-blocking enqueue directly (no coroutine per key event).
+                var i = 0
+                while (i < chunks.size) {
+                    val result = writeChannel.trySend(chunks[i])
+                    if (result.isSuccess) {
+                        i++
+                        continue
+                    }
+                    if (result.isClosed) return
+                    // Channel full: move remaining chunks to bounded overflow and start one drain coroutine.
+                    enqueueOverflowLocked(chunks, i)
+                    ensureOverflowDrainLocked(scope)
+                    return
+                }
+                return
+            } else {
+                // Preserve FIFO behind existing overflow.
+                enqueueOverflowLocked(chunks, 0)
+                ensureOverflowDrainLocked(scope)
+                return
+            }
+        }
+    }
+
+    private fun enqueueOverflowLocked(chunks: List<ByteArray>, startIndex: Int) {
+        for (i in startIndex until chunks.size) {
+            val c = chunks[i]
+            if (overflowBytes + c.size > maxOverflowBytes) {
+                // Backpressure: drop newest overflow when bounded limit is exceeded.
+                // Prevents unbounded memory growth during extreme paste/flood.
+                return
+            }
+            overflowQueue.addLast(c)
+            overflowBytes += c.size
+        }
+    }
+
+    private fun ensureOverflowDrainLocked(scope: CoroutineScope) {
+        if (overflowDrainJob?.isActive == true) return
+        overflowDrainJob = scope.launch(Dispatchers.IO) {
             try {
-                if (!_isRunning.value || writeChannel.isClosedForSend) return@launch
-                var offset = 0
-                val chunkSize = 4096
-                while (offset < bytes.size && _isRunning.value && !writeChannel.isClosedForSend) {
-                    val end = minOf(offset + chunkSize, bytes.size)
-                    val chunk = bytes.copyOfRange(offset, end)
+                while (isActive && _isRunning.value && !closed.get()) {
+                    val next = synchronized(overflowLock) {
+                        if (overflowQueue.isEmpty()) {
+                            null
+                        } else {
+                            val b = overflowQueue.removeFirst()
+                            overflowBytes -= b.size
+                            if (overflowBytes < 0) overflowBytes = 0
+                            b
+                        }
+                    } ?: break
+
                     try {
-                        writeChannel.send(chunk) // bounded channel => backpressure, no unbounded memory
-                        offset = end
+                        writeChannel.send(next) // suspends on bounded channel => backpressure
                     } catch (_: Exception) {
-                        // Session closed/restarted mid-write; stop cleanly.
                         break
                     }
                 }
             } finally {
-                writeMutex.unlock()
+                synchronized(overflowLock) {
+                    // If more items were added racily, next enqueue will restart drain.
+                    if (overflowQueue.isEmpty()) {
+                        overflowBytes = 0
+                    }
+                }
             }
         }
+    }
+
+    private fun clearOverflowLocked() {
+        overflowQueue.clear()
+        overflowBytes = 0
     }
 
     fun write(text: String) {
@@ -284,6 +363,12 @@ class TerminalSession(
             // Close PTY fd first to unblock any native read, then wait.
             runCatching { PtyBridge.closeAndWait(oldFd, oldPid) }
         }
+        synchronized(overflowLock) {
+            overflowDrainJob?.cancel()
+            overflowDrainJob = null
+            clearOverflowLocked()
+        }
+        runCatching { writeChannel.close() }
         writerJob?.cancel()
         readerJob?.cancel()
         start(scope, rows, cols)
@@ -292,6 +377,11 @@ class TerminalSession(
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         _isRunning.value = false
+        synchronized(overflowLock) {
+            overflowDrainJob?.cancel()
+            overflowDrainJob = null
+            clearOverflowLocked()
+        }
         runCatching { writeChannel.close() }
         // Close PTY fd before cancelling the blocking native read job so threads never hang.
         val fd = masterFd.getAndSet(-1)

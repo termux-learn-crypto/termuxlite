@@ -33,7 +33,7 @@ class StorageManagerRestoreValidationTest {
             val zip = File(root, "b.zip")
             val dest = File(root, "out").apply { mkdirs() }
             makeZip(zip, listOf("home/hello.txt" to "hi".toByteArray()))
-            val mgr = StorageManager(android.test.mock.MockContext())
+            val mgr = StorageManager()
             val res = mgr.restoreFromBackup(zip, dest)
             assertTrue(res.isSuccess)
             assertTrue(File(dest, "home/hello.txt").exists())
@@ -47,7 +47,7 @@ class StorageManagerRestoreValidationTest {
             val zip = File(root, "b.zip")
             val dest = File(root, "out").apply { mkdirs() }
             makeZip(zip, listOf("home/a.txt" to "1".toByteArray(), "home/a.txt" to "2".toByteArray()))
-            val mgr = StorageManager(android.test.mock.MockContext())
+            val mgr = StorageManager()
             val res = mgr.restoreFromBackup(zip, dest)
             assertTrue(res.isFailure)
         } finally { root.deleteRecursively() }
@@ -60,7 +60,7 @@ class StorageManagerRestoreValidationTest {
             val zip = File(root, "b.zip")
             val dest = File(root, "out").apply { mkdirs() }
             makeZip(zip, listOf("home/../evil.txt" to "x".toByteArray()))
-            val mgr = StorageManager(android.test.mock.MockContext())
+            val mgr = StorageManager()
             val res = mgr.restoreFromBackup(zip, dest)
             assertTrue(res.isFailure)
         } finally { root.deleteRecursively() }
@@ -79,7 +79,7 @@ class StorageManagerBackupRoundTripTest {
             File(usr, "config.txt").writeText("ok")
 
             val zip = File(root, "backup.zip")
-            val mgr = StorageManager(android.test.mock.MockContext())
+            val mgr = StorageManager()
             val backup = mgr.createBackupZip(listOf(home, File(filesDir, "usr")), zip)
             assertTrue(backup.isSuccess)
 
@@ -130,7 +130,7 @@ class StorageManagerRestoreSymlinkSafetyTest {
             val zip = File(root, "b.zip")
             makeZip(zip, emptyList(), dirs = listOf("home/escape/dir/"))
 
-            val mgr = StorageManager(android.test.mock.MockContext())
+            val mgr = StorageManager()
             val res = mgr.restoreFromBackup(zip, dest)
             assertTrue("expected failure", res.isFailure)
             assertTrue(!File(outside, "dir").exists())
@@ -150,7 +150,7 @@ class StorageManagerRestoreSymlinkSafetyTest {
             val zip = File(root, "b.zip")
             makeZip(zip, listOf("home/escape/pwned.txt" to "x".toByteArray()))
 
-            val mgr = StorageManager(android.test.mock.MockContext())
+            val mgr = StorageManager()
             val res = mgr.restoreFromBackup(zip, dest)
             assertTrue("expected failure", res.isFailure)
             assertTrue(!File(outside, "pwned.txt").exists())
@@ -169,7 +169,7 @@ class StorageManagerRestoreSymlinkSafetyTest {
             val zip = File(root, "b.zip")
             makeZip(zip, listOf("home/.bashrc" to "owned".toByteArray()))
 
-            val mgr = StorageManager(android.test.mock.MockContext())
+            val mgr = StorageManager()
             val res = mgr.restoreFromBackup(zip, dest)
             assertTrue("expected failure", res.isFailure)
             // Target file must remain unchanged and symlink must remain.
@@ -193,7 +193,7 @@ class StorageManagerRestoreSymlinkSafetyTest {
                 dirs = listOf("home/", "home/sub/", "home/sub/dir/")
             )
 
-            val mgr = StorageManager(android.test.mock.MockContext())
+            val mgr = StorageManager()
             val res = mgr.restoreFromBackup(zip, dest)
             assertTrue("restore failed: ${res.exceptionOrNull()}", res.isSuccess)
             assertTrue(File(dest, "home/.bashrc").exists())

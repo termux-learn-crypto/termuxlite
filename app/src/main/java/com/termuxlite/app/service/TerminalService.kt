@@ -59,6 +59,21 @@ import java.util.concurrent.atomic.AtomicBoolean
 class TerminalService : Service() {
 
     companion object {
+        internal fun isSafeOpenUrl(raw: String): Boolean {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return false
+            if (trimmed.any { it == '\n' || it == '\r' || it == '\u0000' || it.code < 0x20 }) return false
+            val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
+            val scheme = (uri.scheme ?: "").lowercase()
+            if (scheme != "http" && scheme != "https") return false
+            if (!uri.userInfo.isNullOrEmpty()) return false
+            val host = uri.host?.trim().orEmpty()
+            if (host.isBlank()) return false
+            val port = uri.port
+            if (port != -1 && port !in 1..65535) return false
+            return true
+        }
+
         private const val CHANNEL_ID = "termuxlite_session_channel"
         private const val ALERT_CHANNEL_ID = "termuxlite_alerts"
         private const val NOTIFICATION_ID = 1001
@@ -454,9 +469,12 @@ class TerminalService : Service() {
                 BridgeResponse(200, "ok")
             }
             "/openurl" -> {
-                val url = body.trim()
-                if (url.isEmpty()) return BridgeResponse(400, "missing url")
-                openUrl(url)
+                val raw = body.trim().replace("http://0.0.0.0:", "http://127.0.0.1:")
+                if (raw.isEmpty()) return BridgeResponse(400, "missing url")
+                if (!isSafeOpenUrl(raw)) {
+                    return BridgeResponse(400, "invalid or unsafe url (only http/https allowed)")
+                }
+                openUrl(raw)
                 BridgeResponse(200, "ok")
             }
             "/toast" -> {
@@ -513,14 +531,22 @@ class TerminalService : Service() {
     }
 
     private fun openUrl(url: String) {
+        val normalized = url.trim().replace("http://0.0.0.0:", "http://127.0.0.1:")
+        if (!isSafeOpenUrl(normalized)) {
+            showToast("Blocked unsafe URL")
+            return
+        }
+        val uri = Uri.parse(normalized)
+        val intent = Intent(Intent.ACTION_VIEW, uri)
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         runOnMain {
-            runCatching {
-                val normalized = url.replace("http://0.0.0.0:", "http://127.0.0.1:")
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalized))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
                 startActivity(intent)
-            }.onFailure {
-                Toast.makeText(applicationContext, "Cannot open URL: $url", Toast.LENGTH_SHORT).show()
+            } catch (_: android.content.ActivityNotFoundException) {
+                Toast.makeText(applicationContext, "No app available to open URL", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+                Toast.makeText(applicationContext, "Cannot open URL", Toast.LENGTH_SHORT).show()
             }
         }
     }

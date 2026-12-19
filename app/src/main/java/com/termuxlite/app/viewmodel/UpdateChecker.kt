@@ -110,6 +110,46 @@ object UpdateChecker {
         return match.groupValues[1].lowercase()
     }
 
+    /**
+     * Verifies a file's SHA-256 digest (streaming). Returns false for missing file,
+     * malformed expected digest, or mismatch. Comparison is constant-time.
+     *
+     * Hook point (when in-app install is enabled): after downloading APK to cacheDir/updates/,
+     * call verifyFileSha256(downloadedFile, updateInfo.sha256!!) before launching installer.
+     * Do NOT launch installer on mismatch or missing digest; delete the temp file.
+     */
+    internal fun verifyFileSha256(file: java.io.File, expectedSha256: String): Boolean {
+        val expected = normalizeSha256(expectedSha256) ?: return false
+        if (!file.exists() || !file.isFile) return false
+        val md = try {
+            java.security.MessageDigest.getInstance("SHA-256")
+        } catch (_: Exception) {
+            return false
+        }
+        try {
+            java.io.FileInputStream(file).use { input ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+        } catch (_: Exception) {
+            return false
+        }
+        val actual = md.digest().joinToString("") { "%02x".format(it) }
+        val expectedBytes = expected.toByteArray(Charsets.UTF_8)
+        val actualBytes = actual.toByteArray(Charsets.UTF_8)
+        return java.security.MessageDigest.isEqual(expectedBytes, actualBytes)
+    }
+
+    internal fun normalizeSha256(value: String?): String? {
+        val v = value?.trim()?.lowercase() ?: return null
+        if (!Regex("^[a-f0-9]{64}$").matches(v)) return null
+        return v
+    }
+
     private fun findTrustedApkDownload(json: JSONObject): Pair<String, String?>? {
         val assets = json.optJSONArray("assets") ?: return null
         for (i in 0 until assets.length()) {

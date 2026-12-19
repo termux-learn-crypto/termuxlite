@@ -144,6 +144,9 @@ Java_com_termuxlite_app_terminal_PtyBridge_createSubprocess(
 
     const char *execPathC = execPath.c_str();
     const char *cwdC = cwd.empty() ? nullptr : cwd.c_str();
+    char *const *argvP = argvPtrs.data();
+    char *const *envpP = envPtrs.data();
+    const bool hasEnv = !envStrings.empty();
 
     struct winsize ws;
     memset(&ws, 0, sizeof(ws));

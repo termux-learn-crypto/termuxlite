@@ -27,10 +27,10 @@ enum class ProjectTemplate(val label: String, val description: String) {
     WEB("HTML / CSS / JS", "Static website starter")
 }
 
-class StorageManager(private val context: Context) {
+class StorageManager(private val context: Context? = null) {
 
     fun getDisplayName(uri: Uri): String {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        (context ?: error("Context required")).contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 if (idx >= 0) return cursor.getString(idx) ?: "imported_file"
@@ -45,7 +45,7 @@ class StorageManager(private val context: Context) {
         val destFile = uniqueFile(targetDir, safeName)
 
         // Best-effort declared size check (may be missing/unknown).
-        val declaredSize = context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+        val declaredSize = (context ?: error("Context required")).contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
                 if (idx >= 0 && !cursor.isNull(idx)) cursor.getLong(idx) else null
@@ -57,7 +57,7 @@ class StorageManager(private val context: Context) {
 
         var total = 0L
         try {
-            context.contentResolver.openInputStream(uri)?.use { input ->
+            (context ?: error("Context required")).contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(destFile).use { output ->
                     val buf = ByteArray(16 * 1024)
                     while (true) {
@@ -81,7 +81,7 @@ class StorageManager(private val context: Context) {
 
     fun exportFile(sourceFile: File, destUri: Uri): Result<Unit> = runCatching {
         require(sourceFile.exists() && sourceFile.isFile) { "Source file does not exist" }
-        context.contentResolver.openOutputStream(destUri)?.use { output ->
+        (context ?: error("Context required")).contentResolver.openOutputStream(destUri)?.use { output ->
             FileInputStream(sourceFile).use { input ->
                 input.copyTo(output)
             }
@@ -95,7 +95,7 @@ class StorageManager(private val context: Context) {
         require(ext in setOf("ttf", "otf")) { "Please pick a .ttf or .otf font file" }
         if (!fontsDir.exists()) fontsDir.mkdirs()
 
-        val declaredSize = context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+        val declaredSize = (context ?: error("Context required")).contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
                 if (idx >= 0 && !cursor.isNull(idx)) cursor.getLong(idx) else null
@@ -111,7 +111,7 @@ class StorageManager(private val context: Context) {
         val header = ByteArray(4)
         var headerRead = 0
         try {
-            context.contentResolver.openInputStream(uri)?.use { input ->
+            (context ?: error("Context required")).contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(temp).use { output ->
                     val buf = ByteArray(16 * 1024)
                     while (true) {
@@ -329,15 +329,17 @@ class StorageManager(private val context: Context) {
             throw IOException("Not enough free space to restore backup safely.")
         }
 
+        // Transactional restore: extract/validate into staging first, then commit.
+        val stagingPath = Files.createTempDirectory(rootPath, ".restore-staging-")
+        val stagedFiles = mutableListOf<Path>() // relative paths
         val seenEntries = mutableSetOf<String>()
         var entryCount = 0
         var totalBytesRead = 0L
-        val createdPaths = mutableListOf<Path>() // best-effort cleanup on failure
 
         try {
         ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
-            var entry: ZipEntry? = zis.nextEntry
-            while (entry != null) {
+            while (true) {
+                val entry = zis.nextEntry ?: break
                 entryCount++
                 if (entryCount > MAX_RESTORE_ENTRY_COUNT) {
                     throw IOException("Backup archive has too many entries (>$MAX_RESTORE_ENTRY_COUNT).")
@@ -364,8 +366,8 @@ class StorageManager(private val context: Context) {
                     throw IOException("Duplicate entry in backup: $rawName")
                 }
 
-                val targetPath = rootPath.resolve(relativePath).normalize()
-                if (!targetPath.startsWith(rootPath)) {
+                val targetPath = stagingPath.resolve(relativePath).normalize()
+                if (!targetPath.startsWith(stagingPath)) {
                     throw IOException("Unsafe path in backup: $rawName")
                 }
 
@@ -379,9 +381,9 @@ class StorageManager(private val context: Context) {
                         throw IOException("Backup restore would exceed safe size/free-space limits.")
                     }
 
-                    val parent = targetPath.parent ?: rootPath
+                    val parent = targetPath.parent ?: stagingPath
                     // Validate/create parent dirs segment-by-segment (no blind createDirectories).
-                    ensureSafeDirectory(rootPath, parent)
+                    ensureSafeDirectory(stagingPath, parent)
 
                     // Inspect final target with NOFOLLOW_LINKS before writing.
                     if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
@@ -429,7 +431,7 @@ class StorageManager(private val context: Context) {
                             Files.move(tempPath, targetPath, StandardCopyOption.REPLACE_EXISTING)
                         }
                         moved = true
-                        createdPaths.add(targetPath)
+                        stagedFiles.add(stagingPath.relativize(targetPath))
                     } finally {
                         if (!moved) {
                             runCatching { Files.deleteIfExists(tempPath) }
@@ -437,28 +439,65 @@ class StorageManager(private val context: Context) {
                     }
                 } else {
                     // Validate/create directory entry path segment-by-segment.
-                    val dir = ensureSafeDirectory(rootPath, targetPath)
-                    if (dir != rootPath) createdPaths.add(dir)
+                    ensureSafeDirectory(stagingPath, targetPath)
                 }
 
                 zis.closeEntry()
-                entry = zis.nextEntry
             }
         }
+
+        // Commit phase: only after full validation/extraction succeeded.
+        val committedBackups = mutableListOf<Pair<Path, Path>>() // dst, backup
+        val committedTargets = mutableListOf<Path>()
+        try {
+            for (rel in stagedFiles) {
+                val src = stagingPath.resolve(rel).normalize()
+                val dst = rootPath.resolve(rel).normalize()
+                if (!src.startsWith(stagingPath) || !dst.startsWith(rootPath)) {
+                    throw IOException("Unsafe staged restore path: $rel")
+                }
+                val dstParent = dst.parent ?: rootPath
+                ensureSafeDirectory(rootPath, dstParent)
+
+                if (Files.exists(dst, LinkOption.NOFOLLOW_LINKS)) {
+                    if (Files.isSymbolicLink(dst)) {
+                        throw IOException("Refusing to overwrite symlink during restore commit: $rel")
+                    }
+                    if (Files.isDirectory(dst, LinkOption.NOFOLLOW_LINKS)) {
+                        throw IOException("Refusing to overwrite directory during restore commit: $rel")
+                    }
+                    val backup = Files.createTempFile(dstParent, ".restore-bak-", ".tmp")
+                    Files.deleteIfExists(backup)
+                    Files.move(dst, backup, StandardCopyOption.REPLACE_EXISTING)
+                    committedBackups.add(dst to backup)
+                }
+
+                try {
+                    Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(src, dst, StandardCopyOption.REPLACE_EXISTING)
+                }
+                committedTargets.add(dst)
+            }
+            // Commit succeeded: remove backups.
+            committedBackups.forEach { (_, backup) -> runCatching { Files.deleteIfExists(backup) } }
         } catch (e: Exception) {
-            // Best-effort cleanup of partially extracted files/dirs (temp files already cleaned above).
-            // Directories may remain if non-empty; we only remove files and empty dirs we created.
-            for (p in createdPaths.asReversed()) {
+            // Best-effort rollback: restore backups for files we replaced.
+            for ((dst, backup) in committedBackups.asReversed()) {
                 runCatching {
-                    if (Files.exists(p, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
-                        Files.deleteIfExists(p)
-                    } else {
-                        // delete only if empty
-                        runCatching { Files.deleteIfExists(p) }
+                    if (Files.exists(backup, LinkOption.NOFOLLOW_LINKS)) {
+                        Files.move(backup, dst, StandardCopyOption.REPLACE_EXISTING)
                     }
                 }
             }
+            for (dst in committedTargets.asReversed()) {
+                val hadBackup = committedBackups.any { it.first == dst }
+                if (!hadBackup) runCatching { if (Files.exists(dst, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(dst, LinkOption.NOFOLLOW_LINKS)) Files.deleteIfExists(dst) }
+            }
             throw e
+        }
+        } finally {
+            runCatching { stagingPath.toFile().deleteRecursively() }
         }
     }
 

@@ -12,7 +12,7 @@ class Vt100EmulatorParserTest {
         val longCsi = "\u001B[" + "1;".repeat(3000) // > MAX_CSI_LENGTH, never terminated
         emu.processText(longCsi)
         emu.processText("OK")
-        val row = emu.buffer.getRow(0).joinToString("") { it.char.toString() }.trimEnd()
+        val row = emu.buffer.activeGrid()[0].joinToString("") { it.char.toString() }.trimEnd()
         assertTrue(row.contains("OK"))
     }
 
@@ -23,7 +23,7 @@ class Vt100EmulatorParserTest {
         val longOsc = "\u001B]2;" + "A".repeat(70_000) // > MAX_OSC_LENGTH
         emu.processText(longOsc)
         emu.processText("OK")
-        val row = emu.buffer.getRow(0).joinToString("") { it.char.toString() }.trimEnd()
+        val row = emu.buffer.activeGrid()[0].joinToString("") { it.char.toString() }.trimEnd()
         assertTrue(row.contains("OK"))
         // title should not be set to the huge/partial payload
         assertTrue(title == null || (title?.length ?: 0) < 1024)
@@ -36,7 +36,7 @@ class Vt100EmulatorParserTest {
         emu.processText("\u001B]2;MyTitle\u0007")
         emu.processText("\u001B[31mHi\u001B[0m")
         assertEquals("MyTitle", title)
-        val row = emu.buffer.getRow(0).joinToString("") { it.char.toString() }.trimEnd()
+        val row = emu.buffer.activeGrid()[0].joinToString("") { it.char.toString() }.trimEnd()
         assertTrue(row.contains("Hi"))
     }
 }
