@@ -67,7 +67,7 @@ class TerminalSession(
         lastCols = cols
         // Recreate channel in case a previous start cycle closed it.
         if (writeChannel.isClosedForSend || writeChannel.isClosedForReceive) {
-            writeChannel = Channel(capacity = Channel.UNLIMITED)
+            writeChannel = Channel(capacity = 256)
         }
 
         val spec = envManager.buildShellLaunchSpec()
@@ -154,6 +154,24 @@ class TerminalSession(
                 }
             }
 
+            // Flush decoder on EOF/exit so trailing incomplete UTF-8 bytes are handled cleanly.
+            try {
+                val tailBuf = ByteBuffer.wrap(pendingBytes, 0, pendingLen)
+                charBuffer.clear()
+                decoder.decode(tailBuf, charBuffer, true)
+                decoder.flush(charBuffer)
+                charBuffer.flip()
+                if (charBuffer.hasRemaining()) {
+                    val tail = charBuffer.toString()
+                    synchronized(emulator) {
+                        emulator.processText(tail)
+                    }
+                    _renderRevision.value++
+                }
+            } catch (_: Exception) {
+                // Never crash session teardown on decoder flush.
+            }
+
             val pid = childPid.getAndSet(-1)
             val exitCode = if (pid > 0) PtyBridge.waitForProcess(pid) else 0
             _isRunning.value = false
@@ -165,6 +183,36 @@ class TerminalSession(
         }
     }
 
+    private fun enqueueWrite(bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        // Fast path for small interactive writes.
+        val result = writeChannel.trySend(bytes)
+        if (result.isSuccess) return
+        if (result.isClosed) return
+
+        // Large/manual paste or backpressure: chunk and suspend on IO dispatcher (never main thread).
+        val scope = lastScope
+        if (scope == null) {
+            // Best-effort fallback: drop only if no scope exists (session not started).
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            var offset = 0
+            val chunkSize = 4096
+            while (offset < bytes.size && _isRunning.value && !writeChannel.isClosedForSend) {
+                val end = minOf(offset + chunkSize, bytes.size)
+                val chunk = bytes.copyOfRange(offset, end)
+                try {
+                    writeChannel.send(chunk)
+                    offset = end
+                } catch (_: Exception) {
+                    // Session closed mid-write; stop cleanly.
+                    break
+                }
+            }
+        }
+    }
+
     fun write(text: String) {
         if (!_isRunning.value) {
             if (text == "\r" || text == "\n" || text == "\r\n") {
@@ -172,7 +220,7 @@ class TerminalSession(
             }
             return
         }
-        writeChannel.trySend(text.toByteArray(StandardCharsets.UTF_8))
+        enqueueWrite(text.toByteArray(StandardCharsets.UTF_8))
     }
 
     fun writeBytes(bytes: ByteArray) {
@@ -182,7 +230,7 @@ class TerminalSession(
             }
             return
         }
-        writeChannel.trySend(bytes)
+        enqueueWrite(bytes)
     }
 
     fun sendSigInt() {

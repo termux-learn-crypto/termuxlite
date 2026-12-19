@@ -35,7 +35,10 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -60,6 +63,9 @@ class TerminalService : Service() {
         private const val ALERT_CHANNEL_ID = "termuxlite_alerts"
         private const val NOTIFICATION_ID = 1001
         const val BRIDGE_PORT = 8765
+        const val BRIDGE_TOKEN_ENV = "KALIROOTLESS_BRIDGE_TOKEN"
+        private const val BRIDGE_PREFS = "termuxlite_bridge"
+        private const val KEY_BRIDGE_TOKEN = "bridge_token"
         const val ACTION_STOP = "com.termuxlite.app.ACTION_STOP"
         const val ACTION_ACQUIRE_WAKELOCK = "com.termuxlite.app.ACTION_ACQUIRE_WAKELOCK"
         const val ACTION_RELEASE_WAKELOCK = "com.termuxlite.app.ACTION_RELEASE_WAKELOCK"
@@ -68,6 +74,17 @@ class TerminalService : Service() {
         const val ACTION_SETUP_STORAGE = "com.termuxlite.app.action.SETUP_STORAGE"
         const val ACTION_NEW_SESSION_FROM_NOTIFICATION = "com.termuxlite.app.ACTION_NEW_SESSION_FROM_NOTIFICATION"
         const val EXTRA_CREATE_SESSION = "extra_create_session"
+
+        fun getOrCreateBridgeToken(context: Context): String {
+            val prefs = context.getSharedPreferences(BRIDGE_PREFS, MODE_PRIVATE)
+            val existing = prefs.getString(KEY_BRIDGE_TOKEN, null)
+            if (!existing.isNullOrBlank()) return existing
+            val bytes = ByteArray(32)
+            java.security.SecureRandom().nextBytes(bytes)
+            val token = bytes.joinToString("") { "%02x".format(it) }
+            prefs.edit().putString(KEY_BRIDGE_TOKEN, token).apply()
+            return token
+        }
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -130,6 +147,7 @@ class TerminalService : Service() {
 
     override fun onDestroy() {
         stopBridge()
+        bridgeExecutor.shutdownNow()
         releaseWakeLock()
         super.onDestroy()
     }
@@ -258,8 +276,9 @@ class TerminalService : Service() {
     private fun startBridge() {
         if (!bridgeRunning.compareAndSet(false, true)) return
         bridgeThread = Thread({
+            var server: ServerSocket? = null
             try {
-                val server = ServerSocket(BRIDGE_PORT, 8, InetAddress.getByName("127.0.0.1"))
+                server = ServerSocket(BRIDGE_PORT, 8, InetAddress.getByName("127.0.0.1"))
                 bridgeServer = server
                 while (bridgeRunning.get() && !server.isClosed) {
                     val socket = try {
@@ -268,7 +287,7 @@ class TerminalService : Service() {
                         break
                     }
                     try {
-                        socket.soTimeout = 5000
+                        socket.soTimeout = 3000
                         bridgeExecutor.execute {
                             try {
                                 handleConnection(socket)
@@ -277,6 +296,8 @@ class TerminalService : Service() {
                                 runCatching { socket.close() }
                             }
                         }
+                    } catch (_: RejectedExecutionException) {
+                        runCatching { socket.close() }
                     } catch (_: Exception) {
                         runCatching { socket.close() }
                     }
@@ -284,6 +305,10 @@ class TerminalService : Service() {
             } catch (e: Exception) {
                 // Port already in use (e.g. service restarted); keep running without bridge.
                 android.util.Log.w("TermuxLiteBridge", "Bridge server unavailable: ${e.message}")
+            } finally {
+                runCatching { server?.close() }
+                if (bridgeServer === server) bridgeServer = null
+                bridgeRunning.set(false)
             }
         }, "TermuxLiteBridge").apply { isDaemon = true }
         bridgeThread?.start()
@@ -296,30 +321,70 @@ class TerminalService : Service() {
         bridgeThread = null
     }
 
+    private data class BridgeResponse(val status: Int, val message: String)
+
     private fun handleConnection(socket: Socket) {
         socket.use { s ->
-            s.soTimeout = 5000
+            s.soTimeout = 3000
             val input = s.getInputStream()
             val output = BufferedOutputStream(s.getOutputStream())
 
-            val requestLine = readLine(input) ?: return@use
+            val requestLine = readLineLimited(input, 4096) ?: return@use
             val parts = requestLine.split(" ")
-            if (parts.size < 2) return@use
+            if (parts.size < 2) {
+                writeResponse(output, 400, "bad request")
+                return@use
+            }
             val method = parts[0].uppercase()
             val path = parts[1].substringBefore('?')
 
-            var contentLength = 0
-            var headerLine: String?
-            do {
-                headerLine = readLine(input)
-                if (headerLine == null) break
-                val lower = headerLine.lowercase()
-                if (lower.startsWith("content-length:")) {
-                    contentLength = lower.substringAfter(':').trim().toIntOrNull() ?: 0
+            val headers = linkedMapOf<String, String>()
+            var headerCount = 0
+            var totalHeaderBytes = requestLine.length
+            while (true) {
+                val headerLine = readLineLimited(input, 4096) ?: break
+                totalHeaderBytes += headerLine.length
+                if (headerLine.isEmpty()) break
+                headerCount++
+                if (headerCount > 40 || totalHeaderBytes > 64 * 1024) {
+                    writeResponse(output, 431, "headers too large")
+                    return@use
                 }
-            } while (headerLine?.isNotEmpty() == true)
+                val idx = headerLine.indexOf(':')
+                if (idx > 0) {
+                    val name = headerLine.substring(0, idx).trim().lowercase()
+                    val value = headerLine.substring(idx + 1).trim()
+                    headers[name] = value
+                }
+            }
 
-            val bodyBytes = ByteArray(contentLength.coerceIn(0, 1_000_000))
+            val host = headers["host"]?.lowercase()
+            val allowedHosts = setOf("127.0.0.1:$BRIDGE_PORT", "localhost:$BRIDGE_PORT")
+            if (host == null || host !in allowedHosts) {
+                writeResponse(output, 403, "forbidden")
+                return@use
+            }
+
+            // Block browser cross-origin requests (CSRF defense). No CORS headers are emitted.
+            if (headers.containsKey("origin")) {
+                writeResponse(output, 403, "forbidden")
+                return@use
+            }
+
+            val expectedToken = getOrCreateBridgeToken(applicationContext).toByteArray(Charsets.UTF_8)
+            val providedToken = headers["x-bridge-token"]?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
+            if (!MessageDigest.isEqual(expectedToken, providedToken)) {
+                writeResponse(output, 401, "unauthorized")
+                return@use
+            }
+
+            val contentLength = headers["content-length"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            if (contentLength > 64 * 1024) {
+                writeResponse(output, 413, "payload too large")
+                return@use
+            }
+
+            val bodyBytes = ByteArray(contentLength)
             var read = 0
             while (read < bodyBytes.size) {
                 val n = input.read(bodyBytes, read, bodyBytes.size - read)
@@ -330,83 +395,102 @@ class TerminalService : Service() {
 
             val response = try {
                 dispatch(method, path, body)
+            } catch (_: SecurityException) {
+                BridgeResponse(403, "forbidden")
             } catch (e: Exception) {
-                "error: ${e.message}"
+                BridgeResponse(500, "error")
             }
 
-            val payload = response.toByteArray(Charsets.UTF_8)
-            val header = buildString {
-                append("HTTP/1.1 200 OK\r\n")
-                append("Content-Type: text/plain; charset=utf-8\r\n")
-                append("Content-Length: ${payload.size}\r\n")
-                append("Connection: close\r\n\r\n")
-            }.toByteArray(Charsets.UTF_8)
-            output.write(header)
-            output.write(payload)
-            output.flush()
+            writeResponse(output, response.status, response.message)
         }
     }
 
-    private fun readLine(input: InputStream): String? {
+    private fun writeResponse(output: BufferedOutputStream, status: Int, body: String) {
+        val payload = body.toByteArray(Charsets.UTF_8)
+        val statusText = when (status) {
+            200 -> "OK"
+            400 -> "Bad Request"
+            401 -> "Unauthorized"
+            403 -> "Forbidden"
+            404 -> "Not Found"
+            413 -> "Payload Too Large"
+            431 -> "Request Header Fields Too Large"
+            else -> "Error"
+        }
+        val header = buildString {
+            append("HTTP/1.1 $status $statusText\r\n")
+            append("Content-Type: text/plain; charset=utf-8\r\n")
+            append("Content-Length: ${payload.size}\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("Connection: close\r\n\r\n")
+        }.toByteArray(Charsets.UTF_8)
+        output.write(header)
+        output.write(payload)
+        output.flush()
+    }
+
+    private fun readLineLimited(input: InputStream, maxBytes: Int): String? {
         val buffer = StringBuilder()
+        var count = 0
         while (true) {
             val b = input.read()
             if (b == -1) return if (buffer.isEmpty()) null else buffer.toString()
+            count++
+            if (count > maxBytes) return null
             if (b == '\n'.code) break
             if (b != '\r'.code) buffer.append(b.toChar())
-            if (buffer.length > 8192) break
         }
         return buffer.toString()
     }
 
-    private fun dispatch(method: String, path: String, body: String): String {
+    private fun dispatch(method: String, path: String, body: String): BridgeResponse {
         return when (path) {
             "/clip" -> {
-                val text = if (method == "GET") Uri.decode(path) else body
+                val text = if (method == "POST") body else ""
                 runOnMain {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("KaliRootless", text))
                 }
-                "ok"
+                BridgeResponse(200, "ok")
             }
             "/openurl" -> {
                 val url = body.trim()
-                require(url.isNotEmpty()) { "missing url" }
+                if (url.isEmpty()) return BridgeResponse(400, "missing url")
                 openUrl(url)
-                "ok"
+                BridgeResponse(200, "ok")
             }
             "/toast" -> {
                 val params = parseForm(body)
                 val message = params["message"] ?: body.ifBlank { "KaliRootless" }
                 showToast(message)
-                "ok"
+                BridgeResponse(200, "ok")
             }
             "/vibrate" -> {
                 val params = parseForm(body)
                 val ms = (params["ms"] ?: body.ifBlank { "120" }).toLongOrNull() ?: 120L
                 vibrate(ms)
-                "ok"
+                BridgeResponse(200, "ok")
             }
             "/notify" -> {
                 val params = parseForm(body)
                 val title = params["title"] ?: "KaliRootless"
                 val text = params["body"] ?: params["message"] ?: body
                 notify(title, text)
-                "ok"
+                BridgeResponse(200, "ok")
             }
             "/share" -> {
                 val params = parseForm(body)
                 val text = params["text"] ?: body
                 shareText(text)
-                "ok"
+                BridgeResponse(200, "ok")
             }
             "/setup-storage" -> {
                 launchStorageSettings()
-                "ok"
+                BridgeResponse(200, "ok")
             }
-            "/storage-status" -> if (hasStorageAccess()) "granted" else "denied"
-            "/battery" -> batteryStatus()
-            else -> "unknown endpoint: $path"
+            "/storage-status" -> BridgeResponse(200, if (hasStorageAccess()) "granted" else "denied")
+            "/battery" -> BridgeResponse(200, batteryStatus())
+            else -> BridgeResponse(404, "unknown endpoint")
         }
     }
 

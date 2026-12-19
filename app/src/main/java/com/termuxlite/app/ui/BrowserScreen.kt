@@ -163,7 +163,44 @@ fun BrowserScreen(viewModel: TerminalViewModel) {
                     settings.useWideViewPort = true
                     settings.builtInZoomControls = true
                     settings.displayZoomControls = false
-                    webViewClient = WebViewClient()
+                    webViewClient = object : WebViewClient() {
+                        private fun isBlockedBridgeUrl(url: android.net.Uri?): Boolean {
+                            if (url == null) return false
+                            val scheme = (url.scheme ?: "").lowercase()
+                            if (scheme != "http" && scheme != "https") return false
+                            val host = (url.host ?: "").lowercase().trimEnd('.')
+                            val port = if (url.port != -1) url.port else if (scheme == "https") 443 else 80
+                            val local = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+                            return local && port == 8765
+                        }
+
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: android.webkit.WebResourceRequest?): Boolean {
+                            return isBlockedBridgeUrl(request?.url)
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                            return isBlockedBridgeUrl(url?.let { android.net.Uri.parse(it) })
+                        }
+
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: android.webkit.WebResourceRequest?
+                        ): android.webkit.WebResourceResponse? {
+                            if (isBlockedBridgeUrl(request?.url)) {
+                                val body = "Forbidden".toByteArray(Charsets.UTF_8)
+                                return android.webkit.WebResourceResponse(
+                                    "text/plain",
+                                    "utf-8",
+                                    403,
+                                    "Forbidden",
+                                    mapOf("Cache-Control" to "no-store"),
+                                    java.io.ByteArrayInputStream(body)
+                                )
+                            }
+                            return super.shouldInterceptRequest(view, request)
+                        }
+                    }
                     webChromeClient = WebChromeClient()
                     loadUrl(initialUrl)
                     webView = this

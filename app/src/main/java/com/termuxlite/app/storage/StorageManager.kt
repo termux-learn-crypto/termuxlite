@@ -3,7 +3,10 @@ package com.termuxlite.app.storage
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import java.io.BufferedInputStream
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.zip.ZipEntry
@@ -34,11 +37,39 @@ class StorageManager(private val context: Context) {
         if (!targetDir.exists()) targetDir.mkdirs()
         val safeName = getDisplayName(uri).replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val destFile = uniqueFile(targetDir, safeName)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(destFile).use { output ->
-                input.copyTo(output)
-            }
-        } ?: error("Unable to open selected document")
+
+        // Best-effort declared size check (may be missing/unknown).
+        val declaredSize = context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (idx >= 0 && !cursor.isNull(idx)) cursor.getLong(idx) else null
+            } else null
+        }
+        if (declaredSize != null && declaredSize > MAX_IMPORT_FILE_BYTES) {
+            throw IOException("Selected file is too large (${declaredSize / 1024 / 1024} MB). Max allowed is ${MAX_IMPORT_FILE_BYTES / 1024 / 1024} MB.")
+        }
+
+        var total = 0L
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(destFile).use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n.toLong()
+                        if (total > MAX_IMPORT_FILE_BYTES) {
+                            throw IOException("Import exceeded max allowed size (${MAX_IMPORT_FILE_BYTES / 1024 / 1024} MB).")
+                        }
+                        output.write(buf, 0, n)
+                    }
+                    output.flush()
+                }
+            } ?: error("Unable to open selected document")
+        } catch (e: Exception) {
+            runCatching { if (destFile.exists()) destFile.delete() }
+            throw e
+        }
         destFile
     }
 
@@ -152,27 +183,127 @@ class StorageManager(private val context: Context) {
 
     /**
      * Restores a zip created by [createBackupZip]. Entries are written under [destDir]
-     * after stripping the leading source folder name (e.g. `home/`), with zip-slip
-     * protection.
+     * preserving the exact relative path stored in the archive (e.g. `home/.bashrc` ->
+     * `destDir/home/.bashrc`, `usr/...` -> `destDir/usr/...`), with zip-slip
+     * protection and zip-bomb/size validation.
      */
     fun restoreFromBackup(zipFile: File, destDir: File): Result<Unit> = runCatching {
         require(zipFile.exists() && zipFile.isFile) { "Backup archive not found" }
+        val archiveBytes = zipFile.length()
+        if (archiveBytes > MAX_RESTORE_ARCHIVE_BYTES) {
+            throw IOException("Backup archive is too large (${archiveBytes / 1024 / 1024} MB). Max allowed is ${MAX_RESTORE_ARCHIVE_BYTES / 1024 / 1024} MB.")
+        }
         if (!destDir.exists()) destDir.mkdirs()
-        val destCanonical = destDir.canonicalPath
-        ZipInputStream(FileInputStream(zipFile)).use { zis ->
+        val rootPath = destDir.toPath().toAbsolutePath().normalize()
+        val freeSpace = runCatching { destDir.usableSpace }.getOrDefault(Long.MAX_VALUE)
+        if (freeSpace != Long.MAX_VALUE && freeSpace < archiveBytes + (64L * 1024L * 1024L)) {
+            throw IOException("Not enough free space to restore backup safely.")
+        }
+
+        val seenEntries = mutableSetOf<String>()
+        var entryCount = 0
+        var totalBytesRead = 0L
+
+        ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
             var entry: ZipEntry? = zis.nextEntry
             while (entry != null) {
-                if (!entry.isDirectory) {
-                    val name = entry.name.replace('\\', '/')
-                    val stripped = name.substringAfter('/', name)
-                    val target = File(destDir, stripped)
-                    val targetCanonical = target.canonicalPath
-                    require(targetCanonical == destCanonical || targetCanonical.startsWith(destCanonical + File.separator)) {
-                        "Unsafe path in backup: $name"
-                    }
-                    target.parentFile?.mkdirs()
-                    FileOutputStream(target).use { out -> zis.copyTo(out) }
+                entryCount++
+                if (entryCount > MAX_RESTORE_ENTRY_COUNT) {
+                    throw IOException("Backup archive has too many entries (>$MAX_RESTORE_ENTRY_COUNT).")
                 }
+
+                val rawName = entry.name.replace('\\', '/')
+                val normalizedName = rawName.trim().trimStart('/')
+                if (normalizedName.isBlank() || normalizedName.contains('\u0000') || rawName.startsWith("/")) {
+                    throw IOException("Invalid entry name in backup.")
+                }
+                // Preserve full relative path as stored by createBackupZip (e.g. home/.bashrc, usr/...).
+                // Only strip a leading "./" and trailing slash for directory keys.
+                val relativePath = normalizedName.removePrefix("./").trimEnd('/')
+                if (relativePath.isBlank() || relativePath.contains('\u0000')) {
+                    throw IOException("Invalid entry name in backup.")
+                }
+                val segments = relativePath.split('/')
+                if (segments.any { it.isBlank() || it == "." || it == ".." }) {
+                    throw IOException("Unsafe path in backup: $rawName")
+                }
+
+                val normalizedKey = relativePath.lowercase() + if (entry.isDirectory) "/" else ""
+                if (!seenEntries.add(normalizedKey)) {
+                    throw IOException("Duplicate entry in backup: $rawName")
+                }
+
+                val targetPath = rootPath.resolve(relativePath).normalize()
+                if (!targetPath.startsWith(rootPath)) {
+                    throw IOException("Unsafe path in backup: $rawName")
+                }
+
+                if (!entry.isDirectory) {
+                    if (entry.size >= 0 && entry.size > MAX_RESTORE_ENTRY_BYTES) {
+                        throw IOException("Backup entry is too large: $rawName")
+                    }
+                    val remainingTotal = MAX_RESTORE_TOTAL_BYTES - totalBytesRead
+                    val remainingSpace = if (freeSpace == Long.MAX_VALUE) Long.MAX_VALUE else (freeSpace - totalBytesRead - (64L * 1024L * 1024L))
+                    if (remainingTotal <= 0L || remainingSpace <= 0L) {
+                        throw IOException("Backup restore would exceed safe size/free-space limits.")
+                    }
+
+                    val parent = targetPath.parent
+                    if (parent != null) Files.createDirectories(parent)
+                    // Reject symlinks in destination path components.
+                    var cur = rootPath
+                    val rel = rootPath.relativize(targetPath)
+                    for (i in 0 until rel.nameCount - 1) {
+                        cur = cur.resolve(rel.getName(i))
+                        if (Files.exists(cur, java.nio.file.LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(cur)) {
+                            throw IOException("Refusing to restore through symlinked directory: $rawName")
+                        }
+                    }
+                    if (Files.exists(targetPath, java.nio.file.LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(targetPath)) {
+                        Files.delete(targetPath)
+                    }
+
+                    val tempPath = Files.createTempFile(targetPath.parent ?: rootPath, ".restore-", ".part")
+                    var moved = false
+                    var entryBytesRead = 0L
+                    try {
+                        FileOutputStream(tempPath.toFile()).use { out ->
+                            val buf = ByteArray(16 * 1024)
+                            while (true) {
+                                val n = zis.read(buf)
+                                if (n <= 0) break
+                                entryBytesRead += n.toLong()
+                                totalBytesRead += n.toLong()
+                                if (entryBytesRead > MAX_RESTORE_ENTRY_BYTES) {
+                                    throw IOException("Backup entry exceeded max size: $rawName")
+                                }
+                                if (totalBytesRead > MAX_RESTORE_TOTAL_BYTES) {
+                                    throw IOException("Backup restore exceeded total size limit.")
+                                }
+                                if (entry.compressedSize > 0 &&
+                                    entryBytesRead > MAX_COMPRESSION_RATIO_MIN_BYTES &&
+                                    (entryBytesRead / entry.compressedSize) > MAX_COMPRESSION_RATIO
+                                ) {
+                                    throw IOException("Suspicious compression ratio in backup entry: $rawName")
+                                }
+                                out.write(buf, 0, n)
+                            }
+                        }
+                        if (entry.size >= 0 && entryBytesRead != entry.size) {
+                            throw IOException("Backup entry size mismatch: $rawName")
+                        }
+                        Files.move(tempPath, targetPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        moved = true
+                    } finally {
+                        if (!moved) {
+                            runCatching { Files.deleteIfExists(tempPath) }
+                        }
+                    }
+                } else {
+                    val dirPath = targetPath
+                    Files.createDirectories(dirPath)
+                }
+
                 zis.closeEntry()
                 entry = zis.nextEntry
             }
@@ -180,6 +311,14 @@ class StorageManager(private val context: Context) {
     }
 
     companion object {
+        internal const val MAX_RESTORE_ARCHIVE_BYTES: Long = 512L * 1024L * 1024L
+        internal const val MAX_RESTORE_TOTAL_BYTES: Long = 2L * 1024L * 1024L * 1024L
+        internal const val MAX_RESTORE_ENTRY_BYTES: Long = 256L * 1024L * 1024L
+        internal const val MAX_RESTORE_ENTRY_COUNT: Int = 50_000
+        internal const val MAX_COMPRESSION_RATIO: Long = 100L
+        internal const val MAX_COMPRESSION_RATIO_MIN_BYTES: Long = 1L * 1024L * 1024L
+        internal const val MAX_IMPORT_FILE_BYTES: Long = 100L * 1024L * 1024L
+
         private val PYTHON_MAIN = """
             #!/usr/bin/env python3
             # Entry point for the project.

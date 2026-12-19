@@ -13,8 +13,32 @@
 #include <vector>
 #include <string>
 
+#include <mutex>
+#include <unordered_map>
+
 #define LOG_TAG "TermuxLitePTY"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+std::mutex g_reapMutex;
+std::unordered_map<pid_t, bool> g_reaped; // pid -> reaped
+
+bool claimReap(pid_t pid) {
+    std::lock_guard<std::mutex> lock(g_reapMutex);
+    auto it = g_reaped.find(pid);
+    if (it != g_reaped.end() && it->second) {
+        return false;
+    }
+    g_reaped[pid] = true; // claimed/reaped ownership
+    return true;
+}
+
+bool alreadyReaped(pid_t pid) {
+    std::lock_guard<std::mutex> lock(g_reapMutex);
+    auto it = g_reaped.find(pid);
+    return it != g_reaped.end() && it->second;
+}
+} // namespace
 
 extern "C" {
 
@@ -84,6 +108,24 @@ Java_com_termuxlite_app_terminal_PtyBridge_createSubprocess(
         }
     }
 
+    // Build argv/envp pointer arrays BEFORE fork() (no heap allocations in child).
+    std::vector<char *> argvPtrs;
+    argvPtrs.reserve(argStrings.size() + 1);
+    for (auto &s : argStrings) {
+        argvPtrs.push_back(const_cast<char *>(s.c_str()));
+    }
+    argvPtrs.push_back(nullptr);
+
+    std::vector<char *> envPtrs;
+    envPtrs.reserve(envStrings.size() + 1);
+    for (auto &s : envStrings) {
+        envPtrs.push_back(const_cast<char *>(s.c_str()));
+    }
+    envPtrs.push_back(nullptr);
+
+    const char *execPathC = execPath.c_str();
+    const char *cwdC = cwd.empty() ? nullptr : cwd.c_str();
+
     struct winsize ws;
     memset(&ws, 0, sizeof(ws));
     ws.ws_row = static_cast<unsigned short>(rows > 0 ? rows : 24);
@@ -98,41 +140,28 @@ Java_com_termuxlite_app_terminal_PtyBridge_createSubprocess(
     }
 
     if (pid == 0) {
-        // Child process: only async-signal-safe / POSIX operations here
+        // Child process: ONLY async-signal-safe / POSIX operations here.
+        // No heap allocations, no JNI, no C++ object construction, no stdio.
         sigset_t signals_to_unblock;
         sigfillset(&signals_to_unblock);
         sigprocmask(SIG_UNBLOCK, &signals_to_unblock, nullptr);
 
-        if (!cwd.empty()) {
-            if (chdir(cwd.c_str()) != 0) {
-                // Fallback silently if cwd doesn't exist yet
+        if (cwdC != nullptr) {
+            if (chdir(cwdC) != 0) {
+                _exit(127);
             }
         }
 
-        // Set close-on-exec is not needed for stdio, reset terminal flags
         struct termios tios;
         if (tcgetattr(STDIN_FILENO, &tios) == 0) {
             tios.c_iflag |= IUTF8;
             tcsetattr(STDIN_FILENO, TCSANOW, &tios);
         }
 
-        std::vector<char *> argvPtrs;
-        argvPtrs.reserve(argStrings.size() + 1);
-        for (auto &s : argStrings) {
-            argvPtrs.push_back(const_cast<char *>(s.c_str()));
-        }
-        argvPtrs.push_back(nullptr);
-
-        if (!envStrings.empty()) {
-            std::vector<char *> envPtrs;
-            envPtrs.reserve(envStrings.size() + 1);
-            for (auto &s : envStrings) {
-                envPtrs.push_back(const_cast<char *>(s.c_str()));
-            }
-            envPtrs.push_back(nullptr);
-            execve(execPath.c_str(), argvPtrs.data(), envPtrs.data());
+        if (hasEnv) {
+            execve(execPathC, argvP, envpP);
         } else {
-            execvp(execPath.c_str(), argvPtrs.data());
+            execvp(execPathC, argvP);
         }
 
         _exit(127);
@@ -248,6 +277,9 @@ Java_com_termuxlite_app_terminal_PtyBridge_waitForProcess(
         jobject /* thiz */,
         jint pid) {
     if (pid <= 0) return -1;
+    if (!claimReap(static_cast<pid_t>(pid))) {
+        return -1; // already reaped by another caller
+    }
     int status = 0;
     pid_t ret;
     do {
@@ -270,17 +302,27 @@ Java_com_termuxlite_app_terminal_PtyBridge_closeAndWait(
         close(fd);
     }
     if (pid > 0) {
+        if (!claimReap(static_cast<pid_t>(pid))) {
+            return; // already reaped by another caller
+        }
         kill(-pid, SIGHUP);
         kill(pid, SIGHUP);
         int status = 0;
         for (int attempt = 0; attempt < 5; attempt++) {
             pid_t res = waitpid(pid, &status, WNOHANG);
-            if (res == pid || res < 0) return;
+            if (res == pid) return;
+            if (res < 0) {
+                if (errno == EINTR) { attempt--; continue; }
+                return;
+            }
             usleep(20000);
         }
         kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
-        waitpid(pid, &status, 0);
+        pid_t ret;
+        do {
+            ret = waitpid(pid, &status, 0);
+        } while (ret < 0 && errno == EINTR);
     }
 }
 

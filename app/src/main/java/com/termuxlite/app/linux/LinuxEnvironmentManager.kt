@@ -81,16 +81,59 @@ class LinuxEnvironmentManager(private val context: Context) {
             // .py extension. Every other asset becomes an extensionless command in ~/bin.
             val commandName = if (assetName == "_common.py") assetName else assetName.removeSuffix(".py")
             val target = File(binDir, commandName)
-            val content = runCatching {
+            val raw = runCatching {
                 context.assets.open("scripts/$assetName").bufferedReader().use { it.readText() }
             }.getOrNull() ?: return@forEach
-            if (!target.exists() || target.readText() != content) {
+            val content = if (assetName == "_common.py") patchBridgeCommonScript(raw) else raw
+            if (!target.exists() || runCatching { target.readText() }.getOrNull() != content) {
                 runCatching {
                     target.writeText(content)
                     target.setExecutable(true)
                 }
             }
         }
+    }
+
+    /**
+     * Injects bridge token header support into the shared Python helper script.
+     * The token is read from env (KALIROOTLESS_BRIDGE_TOKEN) and sent as X-Bridge-Token.
+     */
+    private fun patchBridgeCommonScript(content: String): String {
+        if (content.contains("X-Bridge-Token")) return content
+        val needle = """def post(path, data=b"", content_type="text/plain"):
+    req = urllib.request.Request(url(path), data=data, method="POST")
+    req.add_header("Content-Type", content_type)
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.read().decode("utf-8")"""
+        val replacement = """def _bridge_token():
+    return os.environ.get("${TerminalService.BRIDGE_TOKEN_ENV}", "")
+
+
+def _apply_bridge_headers(req):
+    token = _bridge_token()
+    if token:
+        req.add_header("X-Bridge-Token", token)
+
+
+def post(path, data=b"", content_type="text/plain"):
+    req = urllib.request.Request(url(path), data=data, method="POST")
+    req.add_header("Content-Type", content_type)
+    _apply_bridge_headers(req)
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.read().decode("utf-8")"""
+        var patched = if (content.contains(needle)) content.replace(needle, replacement) else content
+
+        val getNeedle = """def get(path):
+    req = urllib.request.Request(url(path), method="GET")
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.read().decode("utf-8")"""
+        val getReplacement = """def get(path):
+    req = urllib.request.Request(url(path), method="GET")
+    _apply_bridge_headers(req)
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.read().decode("utf-8")"""
+        if (patched.contains(getNeedle)) patched = patched.replace(getNeedle, getReplacement)
+        return patched
     }
 
     fun isBootstrapped(): Boolean {
@@ -156,6 +199,7 @@ class LinuxEnvironmentManager(private val context: Context) {
                 add("/bin/bash"); add("-l")
             }.toTypedArray()
 
+            val bridgeToken = TerminalService.getOrCreateBridgeToken(context)
             val env = arrayOf(
                 "TERM=xterm-256color",
                 "COLORTERM=truecolor",
@@ -175,6 +219,7 @@ class LinuxEnvironmentManager(private val context: Context) {
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/termuxlite/.local/bin:/home/termuxlite/bin",
                 "DEBIAN_FRONTEND=noninteractive",
                 "TERMUXLITE_BRIDGE_PORT=${TerminalService.BRIDGE_PORT}",
+                "${TerminalService.BRIDGE_TOKEN_ENV}=$bridgeToken",
                 "TERMUXLITE_HOME=/home/termuxlite"
             )
             return ShellLaunchSpec(
@@ -198,6 +243,7 @@ class LinuxEnvironmentManager(private val context: Context) {
             "LANG=C.UTF-8",
             "PS1=termuxlite:\\w\\\$ ",
             "TERMUXLITE_BRIDGE_PORT=${TerminalService.BRIDGE_PORT}",
+            "${TerminalService.BRIDGE_TOKEN_ENV}=${TerminalService.getOrCreateBridgeToken(context)}",
             "TERMUXLITE_HOME=${homeDir.absolutePath}"
         )
         return ShellLaunchSpec(

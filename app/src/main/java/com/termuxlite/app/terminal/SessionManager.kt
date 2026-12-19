@@ -96,11 +96,11 @@ object SessionManager {
 
     fun closeSession(index: Int, context: Context) {
         var shouldCreateReplacement = false
+        val removed: TerminalSession?
         synchronized(lock) {
             val list = _sessions.value.toMutableList()
             if (index !in list.indices) return
-            val removed = list.removeAt(index)
-            removed.close()
+            removed = list.removeAt(index)
             if (list.isEmpty()) {
                 _sessions.value = emptyList()
                 _activeIndex.value = 0
@@ -110,6 +110,8 @@ object SessionManager {
                 _activeIndex.value = _activeIndex.value.coerceIn(0, list.lastIndex)
             }
         }
+        // Blocking cleanup outside lock.
+        runCatching { removed?.close() }
         if (shouldCreateReplacement) createNewSession(context)
     }
 
@@ -119,13 +121,12 @@ object SessionManager {
      */
     fun restartSession(index: Int, context: Context) {
         val session: TerminalSession
+        val old: TerminalSession
         synchronized(lock) {
             val list = _sessions.value.toMutableList()
             if (index !in list.indices) return
-            val old = list[index]
+            old = list[index]
             val manager = envManager ?: LinuxEnvironmentManager(context.applicationContext).also { envManager = it }
-            old.close()
-
             session = TerminalSession(
                 id = UUID.randomUUID().toString(),
                 initialTitle = "bash ${counter++}",
@@ -137,6 +138,8 @@ object SessionManager {
             _sessions.value = list
             _activeIndex.value = index.coerceIn(0, list.lastIndex)
         }
+        // Blocking cleanup outside lock.
+        runCatching { old.close() }
 
         startupCommand?.takeIf { it.isNotBlank() }?.let { cmd ->
             serviceScope.launch {

@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 
 data class UpdateInfo(
@@ -14,11 +15,19 @@ data class UpdateInfo(
     val releaseNotes: String,
     val releaseUrl: String,
     val downloadUrl: String,
+    val sha256: String? = null,
     val isUpdateAvailable: Boolean
 )
 
 object UpdateChecker {
     private const val API_URL = "https://api.github.com/repos/termux-learn-crypto/termuxlite/releases/latest"
+    private const val OWNER = "termux-learn-crypto"
+    private const val REPO = "termuxlite"
+    private val TRUSTED_DOWNLOAD_HOSTS = setOf(
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    )
 
     suspend fun check(context: Context): Result<UpdateInfo> = withContext(Dispatchers.IO) {
         runCatching {
@@ -34,34 +43,86 @@ object UpdateChecker {
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
                 if (code !in 200..299) error("HTTP $code")
-                val json = JSONObject(body)
-                val tag = json.optString("tag_name", "").trim()
-                val latest = tag.removePrefix("v").removePrefix("V").trim()
-                val notes = json.optString("body", "").trim()
-                val htmlUrl = json.optString("html_url", "https://github.com/termux-learn-crypto/termuxlite/releases/latest").trim()
-                val downloadUrl = findApkDownloadUrl(json) ?: htmlUrl
-                val current = getCurrentVersion(context)
-                UpdateInfo(
-                    currentVersion = current,
-                    latestVersion = latest.ifBlank { current },
-                    releaseNotes = notes,
-                    releaseUrl = htmlUrl,
-                    downloadUrl = downloadUrl,
-                    isUpdateAvailable = isNewerVersion(latest, current)
-                )
+                parseReleaseJson(body, getCurrentVersion(context))
             } finally {
                 conn.disconnect()
             }
         }
     }
 
-    private fun findApkDownloadUrl(json: JSONObject): String? {
+    internal fun parseReleaseJson(body: String, currentVersion: String): UpdateInfo {
+        val json = JSONObject(body)
+        val tag = json.optString("tag_name", "").trim()
+        val latest = tag.removePrefix("v").removePrefix("V").trim()
+        val notes = json.optString("body", "").trim()
+        val rawHtmlUrl = json.optString("html_url", "").trim()
+        val htmlUrl = sanitizeReleaseUrl(rawHtmlUrl)
+            ?: "https://github.com/$OWNER/$REPO/releases/latest"
+        val (downloadUrl, sha256) = findTrustedApkDownload(json) ?: (htmlUrl to null)
+        return UpdateInfo(
+            currentVersion = currentVersion,
+            latestVersion = latest.ifBlank { currentVersion },
+            releaseNotes = notes,
+            releaseUrl = htmlUrl,
+            downloadUrl = downloadUrl,
+            sha256 = sha256,
+            isUpdateAvailable = isNewerVersion(latest, currentVersion)
+        )
+    }
+
+    internal fun sanitizeReleaseUrl(url: String): String? {
+        val uri = parseHttpsUri(url) ?: return null
+        if (uri.host?.lowercase() != "github.com") return null
+        val path = uri.path ?: return null
+        val expectedPrefix = "/$OWNER/$REPO/releases"
+        if (path != expectedPrefix && !path.startsWith("$expectedPrefix/")) return null
+        return uri.toString()
+    }
+
+    internal fun sanitizeDownloadUrl(url: String): String? {
+        val uri = parseHttpsUri(url) ?: return null
+        val host = uri.host?.lowercase() ?: return null
+        if (host !in TRUSTED_DOWNLOAD_HOSTS) return null
+        val path = uri.path ?: return null
+        if (host == "github.com") {
+            val expectedPrefix = "/$OWNER/$REPO/releases/download/"
+            if (!path.startsWith(expectedPrefix)) return null
+        }
+        return uri.toString()
+    }
+
+    internal fun parseHttpsUri(url: String): URI? {
+        return runCatching {
+            val uri = URI(url.trim())
+            if (uri.scheme?.lowercase() != "https") return null
+            if (!uri.userInfo.isNullOrEmpty()) return null
+            val host = uri.host ?: return null
+            if (host.isBlank()) return null
+            val port = uri.port
+            if (port != -1 && port != 443) return null
+            uri
+        }.getOrNull()
+    }
+
+    internal fun extractSha256(text: String?): String? {
+        if (text.isNullOrBlank()) return null
+        val match = Regex("\\b([A-Fa-f0-9]{64})\\b").find(text) ?: return null
+        return match.groupValues[1].lowercase()
+    }
+
+    private fun findTrustedApkDownload(json: JSONObject): Pair<String, String?>? {
         val assets = json.optJSONArray("assets") ?: return null
         for (i in 0 until assets.length()) {
             val a = assets.optJSONObject(i) ?: continue
             val name = a.optString("name", "")
             val url = a.optString("browser_download_url", "")
-            if (name.endsWith(".apk", ignoreCase = true) && url.startsWith("https://")) return url
+            if (!name.endsWith(".apk", ignoreCase = true)) continue
+            val safeUrl = sanitizeDownloadUrl(url) ?: continue
+            val digest = extractSha256(a.optString("digest", null))
+                ?: extractSha256(a.optString("sha256", null))
+                ?: extractSha256(a.optString("label", null))
+                ?: extractSha256(json.optString("body", ""))
+            return safeUrl to digest
         }
         return null
     }

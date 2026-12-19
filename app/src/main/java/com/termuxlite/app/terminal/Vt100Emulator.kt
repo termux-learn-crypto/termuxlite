@@ -4,6 +4,12 @@ class Vt100Emulator(
     val buffer: TerminalScreenBuffer = TerminalScreenBuffer(),
     private val onTitleChanged: (String) -> Unit = {}
 ) {
+    companion object {
+        const val MAX_CSI_LENGTH = 1024
+        const val MAX_OSC_LENGTH = 64 * 1024
+        const val MAX_ESC_INTERMEDIATE_LENGTH = 32
+    }
+
     private enum class State {
         NORMAL,
         ESC,
@@ -32,11 +38,17 @@ class Vt100Emulator(
             State.OSC_ESC -> {
                 if (ch == '\\') {
                     dispatchOsc(oscBuffer.toString())
-                    oscBuffer.clear()
+                    resetOscBuffer()
                     state = State.NORMAL
                 } else {
-                    oscBuffer.append('\u001B').append(ch)
-                    state = State.OSC
+                    // ESC was seen; if appending would overflow, abort OSC.
+                    if (oscBuffer.length + 2 > MAX_OSC_LENGTH) {
+                        resetOscBuffer()
+                        state = State.NORMAL
+                    } else {
+                        oscBuffer.append('\u001B').append(ch)
+                        state = State.OSC
+                    }
                 }
             }
         }
@@ -64,11 +76,11 @@ class Vt100Emulator(
     private fun handleEsc(ch: Char) {
         when (ch) {
             '[' -> {
-                csiParams.clear()
+                resetCsiBuffer()
                 state = State.CSI
             }
             ']' -> {
-                oscBuffer.clear()
+                resetOscBuffer()
                 state = State.OSC
             }
             '7' -> {
@@ -100,15 +112,39 @@ class Vt100Emulator(
         }
     }
 
+    private fun resetOscBuffer() {
+        oscBuffer.setLength(0)
+        if (oscBuffer.capacity() > MAX_OSC_LENGTH) {
+            oscBuffer.trimToSize()
+            oscBuffer.ensureCapacity(256)
+        }
+    }
+
+    private fun resetCsiBuffer() {
+        csiParams.setLength(0)
+        if (csiParams.capacity() > MAX_CSI_LENGTH) {
+            csiParams.trimToSize()
+            csiParams.ensureCapacity(64)
+        }
+    }
+
     private fun handleOsc(ch: Char) {
         when (ch) {
             '\u0007' -> {
                 dispatchOsc(oscBuffer.toString())
-                oscBuffer.clear()
+                resetOscBuffer()
                 state = State.NORMAL
             }
             '\u001B' -> state = State.OSC_ESC
-            else -> oscBuffer.append(ch)
+            else -> {
+                if (oscBuffer.length >= MAX_OSC_LENGTH) {
+                    // Drop runaway OSC payload and resume parsing cleanly.
+                    resetOscBuffer()
+                    state = State.NORMAL
+                    return
+                }
+                oscBuffer.append(ch)
+            }
         }
     }
 
@@ -126,9 +162,15 @@ class Vt100Emulator(
     private fun handleCsi(ch: Char) {
         if (ch.code in 0x40..0x7E) {
             dispatchCsi(csiParams.toString(), ch)
-            csiParams.clear()
+            resetCsiBuffer()
             state = State.NORMAL
         } else {
+            if (csiParams.length >= MAX_CSI_LENGTH) {
+                // Drop runaway CSI sequence and resume parsing cleanly.
+                resetCsiBuffer()
+                state = State.NORMAL
+                return
+            }
             csiParams.append(ch)
         }
     }

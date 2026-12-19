@@ -303,8 +303,7 @@ class MainActivity : ComponentActivity() {
             !sharedText.isNullOrEmpty() || type.startsWith("text/") -> {
                 val text = sharedText.orEmpty()
                 if (text.isNotBlank()) {
-                    viewModel.pasteSharedText(text)
-                    Toast.makeText(this, "Pasted shared text", Toast.LENGTH_SHORT).show()
+                    viewModel.pasteSharedText(text) // queues for confirmation dialog; never auto-writes PTY
                 }
                 viewModel.navigate(AppDestination.TERMINAL)
             }

@@ -810,12 +810,18 @@ echo __PACK_DONE__""".trimIndent()
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" metasploit-framework
 echo __PACK_DONE__""".trimIndent()
                 } else {
+                    // Do not download/execute remote installer scripts from mutable refs.
+                    // Prefer distro package; fail loudly with manual instructions if unavailable.
                     """$aptGuard
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" curl gnupg2 ca-certificates
-curl -fsSL https://raw.githubusercontent.com/rapid7/metasploit-omnibus/master/config/templates/metasploit-framework-wrappers/msfupdate.erb -o /tmp/msfinstall
-chmod 755 /tmp/msfinstall
-/tmp/msfinstall
-echo __PACK_DONE__""".trimIndent()
+if apt-cache show metasploit-framework >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" metasploit-framework
+  echo __PACK_DONE__
+else
+  echo "metasploit-framework package not available in this distro." >&2
+  echo "For safety, automatic remote installer execution is disabled." >&2
+  echo "Install manually from a trusted, verified source." >&2
+  exit 1
+fi""".trimIndent()
                 }
                 else -> { appendStoreLog("Unknown pack: $packId"); _storeInstalling.value=false; _storeActivePack.value=null; return@launch }
             }
@@ -1144,30 +1150,45 @@ echo __PACK_DONE__""".trimIndent()
         persistSnippets(_snippets.value.filterNot { it.id == id })
     }
 
+    private val _pendingSharedText = MutableStateFlow<String?>(null)
+    val pendingSharedText: StateFlow<String?> = _pendingSharedText.asStateFlow()
+
+    fun queueSharedText(text: String) {
+        val capped = if (text.length > 1_000_000) text.take(1_000_000) else text
+        _pendingSharedText.value = capped
+    }
+
+    fun clearPendingSharedText() {
+        _pendingSharedText.value = null
+    }
+
+    fun sanitizePastedTextForSession(text: String, bracketed: Boolean): String {
+        var sanitized = text
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .trimEnd('\n')
+        // Never allow ESC to break out of bracketed paste or inject terminal controls.
+        if (bracketed) {
+            sanitized = sanitized.replace("\u001B", "")
+        } else {
+            // For non-bracketed mode keep printable content but still neutralize ESC.
+            sanitized = sanitized.replace("\u001B", "")
+        }
+        return sanitized
+    }
+
     fun pasteSnippet(command: String) {
         val s = sessions.value.getOrNull(activeIndex.value) ?: return
-        val sanitized = command.replace("\r\n", "\n").replace('\r', '\n').trimEnd('\n')
-        if (sanitized.isEmpty()) return
         val bracketed = s.emulator.buffer.bracketedPasteMode
+        val sanitized = sanitizePastedTextForSession(command, bracketed)
+        if (sanitized.isEmpty()) return
         val payload = if (bracketed) "\u001b[200~$sanitized\u001b[201~" else sanitized
         sendTextOrControl(payload)
     }
 
     fun pasteSharedText(text: String) {
-        val s = activeSession() ?: run {
-            createNewSession()
-            activeSession()
-        } ?: return
-        val sanitized = text
-            .replace("\r\n", "\n")
-            .replace('\r', '\n')
-            .trimEnd('\n')
-            .replace("\u001b[201~", "")
-            .replace("\u001B[201~", "")
-        if (sanitized.isEmpty()) return
-        val bracketed = s.emulator.buffer.bracketedPasteMode
-        val payload = if (bracketed) "\u001b[200~$sanitized\u001b[201~" else sanitized
-        sendTextOrControl(payload)
+        // Security: never auto-write shared text into PTY. Queue for explicit user action.
+        queueSharedText(text)
     }
 
     fun runSnippet(command: String) {

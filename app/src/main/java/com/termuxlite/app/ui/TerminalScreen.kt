@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -97,6 +98,7 @@ import com.termuxlite.app.viewmodel.AppDestination
 import com.termuxlite.app.viewmodel.ExtraKeySpec
 import com.termuxlite.app.viewmodel.TerminalViewModel
 import android.content.res.Configuration
+import android.widget.Toast
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -130,6 +132,8 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
     val primarySplitSession = sessions.firstOrNull { it.id == splitPrimarySessionId }
     val secondarySession = sessions.firstOrNull { it.id == secondarySessionId }
     val revision by activeSession?.renderRevision?.collectAsState() ?: remember { mutableStateOf(0L) }
+
+    val pendingSharedText by viewModel.pendingSharedText.collectAsState()
     val primarySplitRevision by primarySplitSession?.renderRevision?.collectAsState() ?: remember { mutableStateOf(0L) }
     val secondaryRevision by secondarySession?.renderRevision?.collectAsState() ?: remember { mutableStateOf(0L) }
 
@@ -550,6 +554,66 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
                 )
             }
 
+
+            pendingSharedText?.let { shared ->
+                val hasDangerous = shared.any { ch ->
+                    ch == '\n' || ch == '\r' || ch == '\u001B' || (ch.code < 0x20 && ch != '\t') || ch.code == 0x7F
+                }
+                val preview = buildString {
+                    val limit = 2000
+                    val slice = shared.take(limit)
+                    slice.forEach { ch ->
+                        when (ch) {
+                            '\n' -> append("⏎\\n")
+                            '\r' -> append("␍")
+                            '\t' -> append("⇥")
+                            '\u001B' -> append("\\x1b")
+                            else -> if ((ch.code < 0x20) || ch.code == 0x7F) append("\\x%02x".format(ch.code)) else append(ch)
+                        }
+                    }
+                    if (shared.length > limit) append("\\n… (truncated in preview)")
+                }
+                AlertDialog(
+                    onDismissRequest = { viewModel.clearPendingSharedText() },
+                    containerColor = theme.surface,
+                    titleContentColor = theme.foreground,
+                    textContentColor = theme.foreground,
+                    title = { Text("Shared Text Received") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Text came from another app and was NOT sent to the terminal automatically.", fontSize = 12.sp)
+                            if (hasDangerous) {
+                                Text(
+                                    "Warning: This text contains multiple lines or control/escape sequences that could run commands if pasted directly.",
+                                    color = Color(0xFFFFB74D),
+                                    fontSize = 12.sp
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 220.dp)
+                                    .background(Color(0xFF0F172A), RoundedCornerShape(8.dp))
+                                    .padding(10.dp)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                Text(preview, color = Color(0xFFE2E8F0), fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            clipboard.setText(AnnotatedString(shared))
+                            ClipboardHistoryManager.add(context, shared)
+                            viewModel.clearPendingSharedText()
+                            Toast.makeText(context, "Copied to clipboard — paste manually when ready", Toast.LENGTH_SHORT).show()
+                        }) { Text("Copy to Clipboard", color = theme.accent) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { viewModel.clearPendingSharedText() }) { Text("Dismiss", color = theme.foreground) }
+                    }
+                )
+            }
 
             if (showSshDialog) {
                 AlertDialog(

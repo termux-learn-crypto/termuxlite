@@ -1315,18 +1315,18 @@ class RealTerminalView @JvmOverloads constructor(
 
         // Normalize line endings and strip trailing newlines so a copied command
         // never auto-executes on paste. (User presses Enter intentionally.)
-        val sanitized = clip
+        val bracketed = session?.emulator?.buffer?.bracketedPasteMode == true
+        var sanitized = clip
             .replace("\r\n", "\n")
             .replace('\r', '\n')
             .trimEnd('\n')
-            .replace("\u001b[201~", "")
-            .replace("\u001B[201~", "")
+        // Neutralize ESC to prevent breaking out of bracketed paste / injecting controls.
+        sanitized = sanitized.replace("\u001B", "")
 
         if (sanitized.isEmpty()) return
 
         ClipboardHistoryManager.add(context, sanitized)
 
-        val bracketed = session?.emulator?.buffer?.bracketedPasteMode == true
         val payload = if (bracketed) {
             "\u001b[200~$sanitized\u001b[201~"
         } else {
