@@ -4,6 +4,7 @@ import com.termuxlite.app.linux.LinuxEnvironmentManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -16,6 +17,10 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+
+private const val INPUT_QUEUE_CAPACITY = 256
+private fun createInputChannel(): Channel<ByteArray> =
+    Channel(capacity = INPUT_QUEUE_CAPACITY, onBufferOverflow = BufferOverflow.SUSPEND)
 
 class TerminalSession(
     val id: String,
@@ -48,7 +53,7 @@ class TerminalSession(
 
     private var readerJob: Job? = null
     private var writerJob: Job? = null
-    private var writeChannel = Channel<ByteArray>(capacity = Channel.UNLIMITED)
+    private var writeChannel = createInputChannel()
     private var lastScope: CoroutineScope? = null
     private var lastRows: Int = 28
     private var lastCols: Int = 80
@@ -67,7 +72,7 @@ class TerminalSession(
         lastCols = cols
         // Recreate channel in case a previous start cycle closed it.
         if (writeChannel.isClosedForSend || writeChannel.isClosedForReceive) {
-            writeChannel = Channel(capacity = 256)
+            writeChannel = createInputChannel()
         }
 
         val spec = envManager.buildShellLaunchSpec()

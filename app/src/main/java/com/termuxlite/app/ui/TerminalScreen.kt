@@ -1096,7 +1096,7 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
                                             Text("${item.length} chars", color = Color.White.copy(alpha = 0.45f), fontSize = 10.sp)
                                             Spacer(Modifier.weight(1f))
                                             TextButton(onClick = {
-                                                viewModel.pasteSharedText(item)
+                                                viewModel.pasteFromClipboardHistory(item)
                                                 showClipboardSheet = false
                                             }) { Text("Paste", color = theme.accent, fontSize = 12.sp) }
                                             TextButton(onClick = {

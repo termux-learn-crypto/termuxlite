@@ -1177,6 +1177,16 @@ fi""".trimIndent()
         return sanitized
     }
 
+    private fun focusedTerminalSession(): TerminalSession? {
+        if (_splitModeEnabled.value) {
+            val focusId = _focusedSplitSessionId.value
+            if (focusId != null) {
+                sessions.value.firstOrNull { it.id == focusId }?.let { return it }
+            }
+        }
+        return activeSession()
+    }
+
     fun pasteSnippet(command: String) {
         val s = sessions.value.getOrNull(activeIndex.value) ?: return
         val bracketed = s.emulator.buffer.bracketedPasteMode
@@ -1186,6 +1196,22 @@ fi""".trimIndent()
         sendTextOrControl(payload)
     }
 
+    /**
+     * User-initiated paste from in-app Clipboard History.
+     * Writes sanitized text to the focused terminal session via bounded session queue.
+     */
+    fun pasteFromClipboardHistory(text: String) {
+        val session = focusedTerminalSession() ?: return
+        val bracketed = session.emulator.buffer.bracketedPasteMode
+        val sanitized = sanitizePastedTextForSession(text, bracketed)
+        if (sanitized.isEmpty()) return
+        val payload = if (bracketed) "\u001b[200~$sanitized\u001b[201~" else sanitized
+        session.write(payload)
+    }
+
+    /**
+     * External ACTION_SEND only: never auto-write to PTY. Queues text for confirmation dialog.
+     */
     fun pasteSharedText(text: String) {
         // Security: never auto-write shared text into PTY. Queue for explicit user action.
         queueSharedText(text)

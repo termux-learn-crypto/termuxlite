@@ -6,7 +6,13 @@ import android.provider.OpenableColumns
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.zip.ZipEntry
@@ -155,6 +161,64 @@ class StorageManager(private val context: Context) {
         return candidate
     }
 
+    // ---- Safe directory creation (ZIP restore) ---------------------------
+
+    internal fun ensureSafeDirectory(rootPath: Path, dirPath: Path): Path {
+        val root = rootPath.toAbsolutePath().normalize()
+        val target = dirPath.toAbsolutePath().normalize()
+        if (!target.startsWith(root)) {
+            throw IOException("Restore path escapes root: $target")
+        }
+
+        if (target == root) {
+            if (Files.exists(root, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isSymbolicLink(root)) {
+                    throw IOException("Refusing to use symlinked restore root: $root")
+                }
+                if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
+                    throw IOException("Restore root is not a directory: $root")
+                }
+            } else {
+                Files.createDirectory(root)
+            }
+            return root
+        }
+
+        val relative = root.relativize(target)
+        var current = root
+        for (i in 0 until relative.nameCount) {
+            val segment = relative.getName(i)
+            current = current.resolve(segment).normalize()
+            if (!current.startsWith(root)) {
+                throw IOException("Restore path escapes root: $current")
+            }
+
+            // Check symlink FIRST (NOFOLLOW semantics).
+            if (Files.isSymbolicLink(current)) {
+                throw IOException("Refusing to traverse symlink during restore: $current")
+            }
+
+            if (Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
+                if (!Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS)) {
+                    throw IOException("Path component is not a directory: $current")
+                }
+            } else {
+                try {
+                    Files.createDirectory(current)
+                } catch (e: FileAlreadyExistsException) {
+                    // Race/existing path: re-check and fail closed.
+                    if (Files.isSymbolicLink(current)) {
+                        throw IOException("Refusing to traverse symlink during restore: $current", e)
+                    }
+                    if (!Files.exists(current, LinkOption.NOFOLLOW_LINKS) || !Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS)) {
+                        throw IOException("Path component is not a directory: $current", e)
+                    }
+                }
+            }
+        }
+        return current
+    }
+
     // ---- Backup / restore -------------------------------------------------
 
     /**
@@ -193,8 +257,8 @@ class StorageManager(private val context: Context) {
         if (archiveBytes > MAX_RESTORE_ARCHIVE_BYTES) {
             throw IOException("Backup archive is too large (${archiveBytes / 1024 / 1024} MB). Max allowed is ${MAX_RESTORE_ARCHIVE_BYTES / 1024 / 1024} MB.")
         }
-        if (!destDir.exists()) destDir.mkdirs()
         val rootPath = destDir.toPath().toAbsolutePath().normalize()
+        ensureSafeDirectory(rootPath, rootPath)
         val freeSpace = runCatching { destDir.usableSpace }.getOrDefault(Long.MAX_VALUE)
         if (freeSpace != Long.MAX_VALUE && freeSpace < archiveBytes + (64L * 1024L * 1024L)) {
             throw IOException("Not enough free space to restore backup safely.")
@@ -248,26 +312,25 @@ class StorageManager(private val context: Context) {
                         throw IOException("Backup restore would exceed safe size/free-space limits.")
                     }
 
-                    val parent = targetPath.parent
-                    if (parent != null) Files.createDirectories(parent)
-                    // Reject symlinks in destination path components.
-                    var cur = rootPath
-                    val rel = rootPath.relativize(targetPath)
-                    for (i in 0 until rel.nameCount - 1) {
-                        cur = cur.resolve(rel.getName(i))
-                        if (Files.exists(cur, java.nio.file.LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(cur)) {
-                            throw IOException("Refusing to restore through symlinked directory: $rawName")
+                    val parent = targetPath.parent ?: rootPath
+                    // Validate/create parent dirs segment-by-segment (no blind createDirectories).
+                    ensureSafeDirectory(rootPath, parent)
+
+                    // Inspect final target with NOFOLLOW_LINKS before writing.
+                    if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                        if (Files.isSymbolicLink(targetPath)) {
+                            throw IOException("Refusing to overwrite symlink during restore: $rawName")
+                        }
+                        if (Files.isDirectory(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                            throw IOException("Refusing to overwrite directory with file during restore: $rawName")
                         }
                     }
-                    if (Files.exists(targetPath, java.nio.file.LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(targetPath)) {
-                        Files.delete(targetPath)
-                    }
 
-                    val tempPath = Files.createTempFile(targetPath.parent ?: rootPath, ".restore-", ".part")
+                    val tempPath = Files.createTempFile(parent, ".restore-", ".part")
                     var moved = false
                     var entryBytesRead = 0L
                     try {
-                        FileOutputStream(tempPath.toFile()).use { out ->
+                        Files.newOutputStream(tempPath, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { out ->
                             val buf = ByteArray(16 * 1024)
                             while (true) {
                                 val n = zis.read(buf)
@@ -288,11 +351,16 @@ class StorageManager(private val context: Context) {
                                 }
                                 out.write(buf, 0, n)
                             }
+                            out.flush()
                         }
                         if (entry.size >= 0 && entryBytesRead != entry.size) {
                             throw IOException("Backup entry size mismatch: $rawName")
                         }
-                        Files.move(tempPath, targetPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        try {
+                            Files.move(tempPath, targetPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                        } catch (_: AtomicMoveNotSupportedException) {
+                            Files.move(tempPath, targetPath, StandardCopyOption.REPLACE_EXISTING)
+                        }
                         moved = true
                     } finally {
                         if (!moved) {
@@ -300,8 +368,8 @@ class StorageManager(private val context: Context) {
                         }
                     }
                 } else {
-                    val dirPath = targetPath
-                    Files.createDirectories(dirPath)
+                    // Validate/create directory entry path segment-by-segment.
+                    ensureSafeDirectory(rootPath, targetPath)
                 }
 
                 zis.closeEntry()

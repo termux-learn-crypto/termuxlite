@@ -15,28 +15,47 @@
 
 #include <mutex>
 #include <unordered_map>
+#include <cstdint>
 
 #define LOG_TAG "TermuxLitePTY"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace {
-std::mutex g_reapMutex;
-std::unordered_map<pid_t, bool> g_reaped; // pid -> reaped
+struct PidState {
+    uint64_t gen = 0;
+    bool claimed = false; // true once a caller owns reaping
+};
 
-bool claimReap(pid_t pid) {
-    std::lock_guard<std::mutex> lock(g_reapMutex);
-    auto it = g_reaped.find(pid);
-    if (it != g_reaped.end() && it->second) {
-        return false;
-    }
-    g_reaped[pid] = true; // claimed/reaped ownership
+std::mutex g_pidMutex;
+std::unordered_map<pid_t, PidState> g_pidStates;
+uint64_t g_pidGenCounter = 0;
+
+uint64_t registerPid(pid_t pid) {
+    std::lock_guard<std::mutex> lock(g_pidMutex);
+    uint64_t gen = ++g_pidGenCounter;
+    // Always register fresh state for this spawn; replace any stale record.
+    g_pidStates[pid] = PidState{gen, false};
+    return gen;
+}
+
+bool claimReap(pid_t pid, uint64_t &outGen) {
+    std::lock_guard<std::mutex> lock(g_pidMutex);
+    auto it = g_pidStates.find(pid);
+    if (it == g_pidStates.end()) return false;      // missing / already erased
+    if (it->second.claimed) return false;           // already claimed/reaped
+    it->second.claimed = true;
+    outGen = it->second.gen;
     return true;
 }
 
-bool alreadyReaped(pid_t pid) {
-    std::lock_guard<std::mutex> lock(g_reapMutex);
-    auto it = g_reaped.find(pid);
-    return it != g_reaped.end() && it->second;
+void finishReap(pid_t pid, uint64_t gen) {
+    std::lock_guard<std::mutex> lock(g_pidMutex);
+    auto it = g_pidStates.find(pid);
+    if (it == g_pidStates.end()) return;
+    // Erase only if this is the same lifecycle record (guards against PID reuse/re-registration).
+    if (it->second.gen == gen) {
+        g_pidStates.erase(it);
+    }
 }
 } // namespace
 
@@ -167,7 +186,9 @@ Java_com_termuxlite_app_terminal_PtyBridge_createSubprocess(
         _exit(127);
     }
 
-    // Parent process
+    // Parent process: register fresh lifecycle state for this spawn.
+    uint64_t pidGen = registerPid(pid);
+
     int flags = fcntl(masterFd, F_GETFD, 0);
     if (flags >= 0) {
         fcntl(masterFd, F_SETFD, flags | FD_CLOEXEC);
@@ -176,9 +197,20 @@ Java_com_termuxlite_app_terminal_PtyBridge_createSubprocess(
     jintArray result = env->NewIntArray(2);
     if (result == nullptr) {
         close(masterFd);
-        kill(pid, SIGKILL);
-        int status = 0;
-        waitpid(pid, &status, 0);
+        // Claim and reap this PID safely (no stale/recycled PID risk).
+        uint64_t claimGen = 0;
+        if (claimReap(pid, claimGen)) {
+            kill(pid, SIGKILL);
+            int status = 0;
+            pid_t ret;
+            do {
+                ret = waitpid(pid, &status, 0);
+            } while (ret < 0 && errno == EINTR);
+            finishReap(pid, claimGen);
+        } else {
+            // If another path already claimed, ensure our fresh record isn't left behind.
+            finishReap(pid, pidGen);
+        }
         return nullptr;
     }
     jint pair[2] = { static_cast<jint>(masterFd), static_cast<jint>(pid) };
@@ -277,14 +309,18 @@ Java_com_termuxlite_app_terminal_PtyBridge_waitForProcess(
         jobject /* thiz */,
         jint pid) {
     if (pid <= 0) return -1;
-    if (!claimReap(static_cast<pid_t>(pid))) {
-        return -1; // already reaped by another caller
+    uint64_t gen = 0;
+    if (!claimReap(static_cast<pid_t>(pid), gen)) {
+        return -1; // missing/already reaped by another caller
     }
     int status = 0;
     pid_t ret;
     do {
-        ret = waitpid(pid, &status, 0);
+        ret = waitpid(static_cast<pid_t>(pid), &status, 0);
     } while (ret < 0 && errno == EINTR);
+
+    // Erase lifecycle record after waitpid completes (PID/generation identity checked).
+    finishReap(static_cast<pid_t>(pid), gen);
 
     if (ret < 0) return -1;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
@@ -302,27 +338,34 @@ Java_com_termuxlite_app_terminal_PtyBridge_closeAndWait(
         close(fd);
     }
     if (pid > 0) {
-        if (!claimReap(static_cast<pid_t>(pid))) {
-            return; // already reaped by another caller
+        uint64_t gen = 0;
+        if (!claimReap(static_cast<pid_t>(pid), gen)) {
+            return; // missing/already reaped by another caller
         }
         kill(-pid, SIGHUP);
         kill(pid, SIGHUP);
         int status = 0;
+        bool done = false;
         for (int attempt = 0; attempt < 5; attempt++) {
-            pid_t res = waitpid(pid, &status, WNOHANG);
-            if (res == pid) return;
+            pid_t res = waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+            if (res == static_cast<pid_t>(pid)) { done = true; break; }
             if (res < 0) {
                 if (errno == EINTR) { attempt--; continue; }
-                return;
+                done = true; // ECHILD or other error: do not act on recycled PID
+                break;
             }
             usleep(20000);
         }
-        kill(-pid, SIGKILL);
-        kill(pid, SIGKILL);
-        pid_t ret;
-        do {
-            ret = waitpid(pid, &status, 0);
-        } while (ret < 0 && errno == EINTR);
+        if (!done) {
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            pid_t ret;
+            do {
+                ret = waitpid(static_cast<pid_t>(pid), &status, 0);
+            } while (ret < 0 && errno == EINTR);
+        }
+        // Erase lifecycle record after waitpid completes (generation-checked).
+        finishReap(static_cast<pid_t>(pid), gen);
     }
 }
 
