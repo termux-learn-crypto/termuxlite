@@ -81,6 +81,9 @@ class TerminalService : Service() {
         const val BRIDGE_TOKEN_ENV = "KALIROOTLESS_BRIDGE_TOKEN"
         private const val BRIDGE_PREFS = "termuxlite_bridge"
         private const val KEY_BRIDGE_TOKEN = "bridge_token"
+        private const val BRIDGE_MAX_REQUESTS_PER_SECOND = 30
+        private const val BRIDGE_AUTH_FAILURE_LIMIT = 5
+        private const val BRIDGE_AUTH_COOLDOWN_MS = 10_000L
         const val ACTION_STOP = "com.termuxlite.app.ACTION_STOP"
         const val ACTION_ACQUIRE_WAKELOCK = "com.termuxlite.app.ACTION_ACQUIRE_WAKELOCK"
         const val ACTION_RELEASE_WAKELOCK = "com.termuxlite.app.ACTION_RELEASE_WAKELOCK"
@@ -109,6 +112,13 @@ class TerminalService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bridgeExecutor = Executors.newFixedThreadPool(4)
 
+    // Lightweight in-memory bridge throttling (loopback-only bridge, process-local).
+    private val bridgeRateLock = Any()
+    private var bridgeWindowStartMs = 0L
+    private var bridgeWindowCount = 0
+    private var bridgeAuthFailures = 0
+    private var bridgeAuthCooldownUntilMs = 0L
+
     override fun onCreate() {
         super.onCreate()
         SessionManager.init(applicationContext)
@@ -132,9 +142,9 @@ class TerminalService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (e: SecurityException) {
-            android.util.Log.w("TermuxLiteService", "startForeground denied: ${e.message}")
+            android.util.Log.w("KaliRootlessService", "startForeground denied: ${e.message}")
         } catch (e: IllegalStateException) {
-            android.util.Log.w("TermuxLiteService", "startForeground failed: ${e.message}")
+            android.util.Log.w("KaliRootlessService", "startForeground failed: ${e.message}")
         }
     }
 
@@ -175,7 +185,7 @@ class TerminalService : Service() {
             runCatching { wakeLock?.release() }
         }
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TermuxLite::SessionWakeLock").apply {
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KaliRootless::SessionWakeLock").apply {
             setReferenceCounted(false)
             acquire(2 * 60 * 60 * 1000L) // 2h safety timeout, renewable
         }
@@ -227,7 +237,7 @@ class TerminalService : Service() {
         try {
             manager.notify(NOTIFICATION_ID, buildNotification())
         } catch (e: SecurityException) {
-            android.util.Log.w("TermuxLiteService", "notify denied: ${e.message}")
+            android.util.Log.w("KaliRootlessService", "notify denied: ${e.message}")
         }
     }
 
@@ -319,13 +329,13 @@ class TerminalService : Service() {
                 }
             } catch (e: Exception) {
                 // Port already in use (e.g. service restarted); keep running without bridge.
-                android.util.Log.w("TermuxLiteBridge", "Bridge server unavailable: ${e.message}")
+                android.util.Log.w("KaliRootlessBridge", "Bridge server unavailable: ${e.message}")
             } finally {
                 runCatching { server?.close() }
                 if (bridgeServer === server) bridgeServer = null
                 bridgeRunning.set(false)
             }
-        }, "TermuxLiteBridge").apply { isDaemon = true }
+        }, "KaliRootlessBridge").apply { isDaemon = true }
         bridgeThread?.start()
     }
 
@@ -386,12 +396,31 @@ class TerminalService : Service() {
                 return@use
             }
 
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            val (rateOk, authCooldownActive) = synchronized(bridgeRateLock) {
+                val cooldown = nowMs < bridgeAuthCooldownUntilMs
+                val ok = if (cooldown) false else allowBridgeRequestLocked(nowMs)
+                ok to cooldown
+            }
+            if (!rateOk || authCooldownActive) {
+                writeResponse(output, 429, "too many requests")
+                return@use
+            }
+
             val expectedToken = getOrCreateBridgeToken(applicationContext).toByteArray(Charsets.UTF_8)
             val providedToken = headers["x-bridge-token"]?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
             if (!MessageDigest.isEqual(expectedToken, providedToken)) {
-                writeResponse(output, 401, "unauthorized")
+                val cooldownNow = synchronized(bridgeRateLock) {
+                    registerBridgeAuthFailureLocked(android.os.SystemClock.elapsedRealtime())
+                }
+                if (cooldownNow) {
+                    writeResponse(output, 429, "too many requests")
+                } else {
+                    writeResponse(output, 401, "unauthorized")
+                }
                 return@use
             }
+            synchronized(bridgeRateLock) { resetBridgeAuthFailuresLocked() }
 
             val contentLength = headers["content-length"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
             if (contentLength > 64 * 1024) {
@@ -420,6 +449,31 @@ class TerminalService : Service() {
         }
     }
 
+    private fun allowBridgeRequestLocked(nowMs: Long): Boolean {
+        if (nowMs - bridgeWindowStartMs >= 1000L) {
+            bridgeWindowStartMs = nowMs
+            bridgeWindowCount = 0
+        }
+        if (bridgeWindowCount >= BRIDGE_MAX_REQUESTS_PER_SECOND) return false
+        bridgeWindowCount++
+        return true
+    }
+
+    private fun registerBridgeAuthFailureLocked(nowMs: Long): Boolean {
+        bridgeAuthFailures++
+        if (bridgeAuthFailures >= BRIDGE_AUTH_FAILURE_LIMIT) {
+            bridgeAuthCooldownUntilMs = nowMs + BRIDGE_AUTH_COOLDOWN_MS
+            bridgeAuthFailures = 0
+            return true
+        }
+        return false
+    }
+
+    private fun resetBridgeAuthFailuresLocked() {
+        bridgeAuthFailures = 0
+        bridgeAuthCooldownUntilMs = 0L
+    }
+
     private fun writeResponse(output: BufferedOutputStream, status: Int, body: String) {
         val payload = body.toByteArray(Charsets.UTF_8)
         val statusText = when (status) {
@@ -429,6 +483,7 @@ class TerminalService : Service() {
             403 -> "Forbidden"
             404 -> "Not Found"
             413 -> "Payload Too Large"
+            429 -> "Too Many Requests"
             431 -> "Request Header Fields Too Large"
             else -> "Error"
         }

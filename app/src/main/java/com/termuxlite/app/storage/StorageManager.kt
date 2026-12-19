@@ -179,7 +179,7 @@ class StorageManager(private val context: Context? = null) {
             ProjectTemplate.PYTHON -> mapOf(
                 "main.py" to PYTHON_MAIN,
                 "requirements.txt" to "",
-                "README.md" to "# $name\n\nPython project created with TermuxLite.\n"
+                "README.md" to "# $name\n\nPython project created with KaliRootless.\n"
             )
             ProjectTemplate.FLASK -> mapOf(
                 "app.py" to FLASK_APP,
@@ -201,7 +201,7 @@ class StorageManager(private val context: Context? = null) {
                 "index.html" to WEB_INDEX.replace("\$NAME", name),
                 "style.css" to WEB_CSS,
                 "script.js" to WEB_JS,
-                "README.md" to "# $name\n\nOpen index.html in the TermuxLite editor or a browser.\n"
+                "README.md" to "# $name\n\nOpen index.html in the KaliRootless editor or a browser.\n"
             )
         }
         files.forEach { (path, content) ->
@@ -297,12 +297,19 @@ class StorageManager(private val context: Context? = null) {
             sources.forEach { source ->
                 val root = source.parentFile ?: source
                 val basePath = root.absolutePath.trimEnd('/') + "/"
-                source.walkTopDown().forEach { file ->
+                source.walkTopDown().onEnter { dir ->
+                    val p = dir.toPath()
+                    !Files.isSymbolicLink(p)
+                }.forEach { file ->
+                    val path = file.toPath()
+                    // Skip symlinks (files/dirs) and never follow them.
+                    if (Files.isSymbolicLink(path)) return@forEach
+                    if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return@forEach
                     // Never include the archive that is currently being written.
-                    if (!file.isFile || file.canonicalPath == destCanonical) return@forEach
+                    if (file.canonicalPath == destCanonical) return@forEach
                     val rel = file.absolutePath.removePrefix(basePath)
                     zos.putNextEntry(ZipEntry(rel))
-                    FileInputStream(file).use { it.copyTo(zos) }
+                    Files.newInputStream(path).use { it.copyTo(zos) }
                     zos.closeEntry()
                 }
             }
@@ -516,7 +523,7 @@ class StorageManager(private val context: Context? = null) {
             # Entry point for the project.
 
             def main() -> None:
-                print("Hello from TermuxLite!")
+                print("Hello from KaliRootless!")
 
 
             if __name__ == "__main__":
@@ -532,7 +539,7 @@ class StorageManager(private val context: Context? = null) {
 
             @app.get("/")
             def index():
-                return render_template("index.html", title="Flask on TermuxLite")
+                return render_template("index.html", title="Flask on KaliRootless")
 
 
             if __name__ == "__main__":
@@ -568,12 +575,12 @@ class StorageManager(private val context: Context? = null) {
         private val FASTAPI_APP = """
             from fastapi import FastAPI
 
-            app = FastAPI(title="TermuxLite API")
+            app = FastAPI(title="KaliRootless API")
 
 
             @app.get("/")
             def root():
-                return {"message": "Hello from FastAPI on TermuxLite"}
+                return {"message": "Hello from FastAPI on KaliRootless"}
 
 
             @app.get("/health")
@@ -608,7 +615,7 @@ class StorageManager(private val context: Context? = null) {
 
             const server = http.createServer((req, res) => {
               res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-              res.end("Hello from Node.js on TermuxLite!\n");
+              res.end("Hello from Node.js on KaliRootless!\n");
             });
 
             server.listen(port, host, () => {
@@ -629,7 +636,7 @@ class StorageManager(private val context: Context? = null) {
             <body>
               <main>
                 <h1>${'$'}NAME</h1>
-                <p>Static website starter created with TermuxLite.</p>
+                <p>Static website starter created with KaliRootless.</p>
                 <button id="hello">Say hello</button>
               </main>
               <script src="script.js"></script>

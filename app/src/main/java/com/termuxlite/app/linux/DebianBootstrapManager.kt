@@ -467,7 +467,7 @@ class DebianBootstrapManager(
             connectTimeout = 15_000
             readTimeout = 20_000
             instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "TermuxLite/2.0 (Android)")
+            setRequestProperty("User-Agent", "KaliRootless/2.0 (Android)")
         }
         val responseCode = conn.responseCode
         if (responseCode !in 200..299) {
@@ -977,7 +977,7 @@ class DebianBootstrapManager(
               show) shift; exec apt-cache show "${'$'}@" ;;
               list) shift; exec apt list "${'$'}@" ;;
               *)
-                echo "TermuxLite pkg wrapper -> APT (${distro.displayName})"
+                echo "KaliRootless pkg wrapper -> APT (${distro.displayName})"
                 echo "Usage: pkg {update|upgrade|install|remove|search|show|list} [args]"
                 exit 1
                 ;;

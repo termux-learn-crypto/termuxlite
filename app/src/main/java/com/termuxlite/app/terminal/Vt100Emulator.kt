@@ -7,7 +7,6 @@ class Vt100Emulator(
     companion object {
         const val MAX_CSI_LENGTH = 1024
         const val MAX_OSC_LENGTH = 64 * 1024
-        const val MAX_ESC_INTERMEDIATE_LENGTH = 32
     }
 
     private enum class State {

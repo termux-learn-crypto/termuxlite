@@ -203,3 +203,46 @@ class StorageManagerRestoreSymlinkSafetyTest {
         } finally { root.deleteRecursively() }
     }
 }
+
+class StorageManagerBackupSymlinkSafetyTest {
+    @Test
+    fun backupSkipsSymlinkPointingOutsideRoot() {
+        val root = createTempDirectory("smbaklink").toFile()
+        try {
+            val filesDir = File(root, "files").apply { mkdirs() }
+            val home = File(filesDir, "home").apply { mkdirs() }
+            File(home, ".bashrc").writeText("ok")
+            val outside = File(root, "outside-secret.txt").apply { writeText("TOPSECRET") }
+            Files.createSymbolicLink(File(home, "leak.txt").toPath(), outside.toPath())
+
+            val zip = File(root, "backup.zip")
+            val mgr = StorageManager()
+            val res = mgr.createBackupZip(listOf(home), zip)
+            assertTrue("backup failed: ${res.exceptionOrNull()}", res.isSuccess)
+
+            val names = mutableListOf<String>()
+            java.util.zip.ZipInputStream(java.io.FileInputStream(zip)).use { zis ->
+                while (true) {
+                    val e = zis.nextEntry ?: break
+                    names.add(e.name)
+                    zis.closeEntry()
+                }
+            }
+            assertTrue(names.any { it.endsWith(".bashrc") })
+            assertTrue("symlink entry must not be included", names.none { it.endsWith("leak.txt") })
+
+            // Also ensure outside content was not copied into archive by extracting entries textually.
+            val extracted = mutableMapOf<String, ByteArray>()
+            java.util.zip.ZipInputStream(java.io.FileInputStream(zip)).use { zis ->
+                while (true) {
+                    val e = zis.nextEntry ?: break
+                    if (!e.isDirectory) extracted[e.name] = zis.readBytes()
+                    zis.closeEntry()
+                }
+            }
+            assertTrue(extracted.values.none { String(it) == "TOPSECRET" })
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+}

@@ -133,7 +133,48 @@ class TerminalSession(
             for (payload in writeChannel) {
                 val fd = masterFd.get()
                 if (fd < 0 || !isActive) break
-                PtyBridge.writeToFd(fd, payload)
+                var offset = 0
+                var failed = false
+                while (offset < payload.size) {
+                    val chunk = if (offset == 0) payload else payload.copyOfRange(offset, payload.size)
+                    val written = try {
+                        PtyBridge.writeToFd(fd, chunk)
+                    } catch (t: Throwable) {
+                        android.util.Log.e("KaliRootlessPty", "writeToFd threw for fd=$fd", t)
+                        -1
+                    }
+                    if (written <= 0) {
+                        android.util.Log.w("KaliRootlessPty", "PTY write failed (fd=$fd, wrote=$written, len=${chunk.size}); closing session writer")
+                        failed = true
+                        break
+                    }
+                    offset += written
+                    if (written < chunk.size) {
+                        // Defensive: native write loops, but handle short-write contract safely.
+                        android.util.Log.w("KaliRootlessPty", "PTY short write (fd=$fd, wrote=$written/${chunk.size}); continuing remaining bytes")
+                    }
+                }
+                if (failed) {
+                    // Broken FD / write error: stop writer to avoid silent input loss.
+                    _isRunning.value = false
+                    synchronized(overflowLock) {
+                        overflowDrainJob?.cancel()
+                        overflowDrainJob = null
+                        clearOverflowLocked()
+                    }
+                    runCatching { writeChannel.close() }
+                    val staleFd = masterFd.getAndSet(-1)
+                    val pid = childPid.getAndSet(-1)
+                    // Close FD/pid first; cancel reader to avoid a misleading normal-exit message after manual reap.
+                    runCatching { PtyBridge.closeAndWait(staleFd, pid) }
+                    readerJob?.cancel()
+                    synchronized(emulator) {
+                        emulator.processText("\r\n\u001B[31m[PTY write failed; session closed]\u001B[0m\r\n")
+                        emulator.processText("\u001B[90mPress Enter to restart session...\u001B[0m\r\n")
+                    }
+                    _renderRevision.value++
+                    break
+                }
             }
         }
 
