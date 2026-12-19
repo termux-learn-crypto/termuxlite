@@ -46,6 +46,9 @@ class RealTerminalView @JvmOverloads constructor(
     attrs: AttributeSet? = null
 ) : View(context, attrs) {
 
+    /** Invoked on ACTION_DOWN so split panes can immediately claim focus. */
+    var onPaneTouched: (() -> Unit)? = null
+
     var session: TerminalSession? = null
         set(value) {
             field = value
@@ -58,7 +61,20 @@ class RealTerminalView @JvmOverloads constructor(
             clearSearch()
             requestLayout()
             invalidate()
+            postInvalidateOnAnimation()
         }
+
+    fun attachSession(newSession: TerminalSession?) {
+        if (session !== newSession) {
+            session = newSession
+            post {
+                recomputeGrid(forceResize = true)
+                invalidate()
+            }
+        } else {
+            postInvalidateOnAnimation()
+        }
+    }
 
     var terminalTheme: TerminalTheme = com.termuxlite.app.terminal.TerminalThemes.TermuxDark
         set(value) { field = value; invalidate() }
@@ -250,11 +266,11 @@ class RealTerminalView @JvmOverloads constructor(
         if (!isLaidOut) return
         val padX = paddingLeft + paddingRight
         val padY = paddingTop + paddingBottom
-        val usableW = w - padX
-        val usableH = h - padY
-        if (usableW <= 0f || usableH <= 0f) return
-        val cols = (usableW / cellWidthPx).toInt()
-        val rows = (usableH / cellHeightPx).toInt()
+        val usableW = (w - padX).coerceAtLeast(1)
+        val usableH = (h - padY).coerceAtLeast(1)
+        // Safety margin prevents rightmost glyph clipping from float rounding/font hinting.
+        val cols = kotlin.math.floor(((usableW.toFloat() - 4f).coerceAtLeast(1f)) / cellWidthPx).toInt()
+        val rows = kotlin.math.floor(((usableH.toFloat() - 2f).coerceAtLeast(1f)) / cellHeightPx).toInt()
         // Guard transient/tiny layout dimensions (e.g. during Settings -> Terminal return).
         if (cols < 20 || rows < 5) return
         val safeCols = cols.coerceIn(20, 240)
@@ -461,6 +477,9 @@ class RealTerminalView @JvmOverloads constructor(
         session?.let { syncSelectionState(it, allowInvalidate = false) }
         val action = event.actionMasked
         val isDown = action == MotionEvent.ACTION_DOWN
+        if (isDown) {
+            onPaneTouched?.invoke()
+        }
 
         if (isDown) {
             // Claim the gesture up front so Compose parents can't take over the
@@ -975,7 +994,8 @@ class RealTerminalView @JvmOverloads constructor(
 
         val buffer = s.emulator.buffer
         val rowsToDraw = visibleRows()
-        val colsToDraw = ((width - paddingLeft - paddingRight) / cellWidthPx).toInt().coerceAtLeast(1)
+        val usableW = (width - paddingLeft - paddingRight).toFloat()
+        val colsToDraw = kotlin.math.floor(((usableW - 4f).coerceAtLeast(1f)) / cellWidthPx).toInt().coerceAtLeast(1)
         val (topIndex, isAlt, _) = contentMetrics(s)
 
         synchronized(s.emulator) {
@@ -1148,6 +1168,11 @@ class RealTerminalView @JvmOverloads constructor(
 
     /** Convenience for Compose side to force redraw on revision ticks. */
     fun notifyRevisionChanged() {
+        postInvalidateOnAnimation()
+    }
+
+    fun resetViewportToBottom() {
+        scrollOffsetRows = 0
         postInvalidateOnAnimation()
     }
 

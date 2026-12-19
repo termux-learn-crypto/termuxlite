@@ -47,6 +47,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
@@ -59,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.termuxlite.app.R
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.termuxlite.app.service.TerminalService
 import com.termuxlite.app.terminal.CursorStyle
@@ -68,6 +70,8 @@ import com.termuxlite.app.terminal.TerminalThemes
 import com.termuxlite.app.viewmodel.AppDestination
 import com.termuxlite.app.viewmodel.ExtraKeysConfig
 import com.termuxlite.app.viewmodel.TerminalViewModel
+import com.termuxlite.app.viewmodel.UpdateChecker
+import com.termuxlite.app.viewmodel.UpdateInfo
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -100,6 +104,10 @@ fun SettingsScreen(viewModel: TerminalViewModel) {
     var pendingRestore by remember { mutableStateOf<java.io.File?>(null) }
     var pendingRestoreUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var showAboutDiagnostics by remember { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    var updateStatus by remember { mutableStateOf<String?>(null) }
+    var updateChecking by remember { mutableStateOf(false) }
+    val settingsScope = rememberCoroutineScope()
 
     val fontPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importCustomFont(uri)
@@ -359,6 +367,50 @@ fun SettingsScreen(viewModel: TerminalViewModel) {
                         ) { Text(if (storageGranted) "Open settings" else "Grant access", color = theme.background) }
                         TextButton(onClick = { storageGranted = hasAllFilesAccess() }) {
                             Text("Refresh", color = theme.accent)
+                        }
+                    }
+                }
+            }
+
+            SectionTitle("Updates", theme)
+            Surface(color = theme.surface, shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val currentVersion = remember { UpdateChecker.getCurrentVersion(context) }
+                    val statusText = when {
+                        updateChecking -> "Checking for updates..."
+                        updateInfo != null && updateInfo!!.isUpdateAvailable -> "Update available: v${updateInfo!!.latestVersion} (current v${updateInfo!!.currentVersion})"
+                        updateInfo != null -> "Up to date (v${updateInfo!!.currentVersion})"
+                        updateStatus != null -> updateStatus!!
+                        else -> "Current version: v$currentVersion"
+                    }
+                    Text(statusText, color = theme.foreground, fontSize = 13.sp)
+                    val notes = updateInfo?.releaseNotes?.take(280)
+                    if (updateInfo?.isUpdateAvailable == true && !notes.isNullOrBlank()) {
+                        Text(notes, color = theme.foreground.copy(alpha = 0.72f), fontSize = 11.sp)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                if (updateChecking) return@Button
+                                updateChecking = true
+                                updateStatus = null
+                                settingsScope.launch {
+                                    val result = UpdateChecker.check(context)
+                                    updateChecking = false
+                                    result.onSuccess { updateInfo = it }
+                                        .onFailure { updateStatus = "Could not check updates (offline?)" }
+                                }
+                            },
+                            enabled = !updateChecking,
+                            colors = ButtonDefaults.buttonColors(containerColor = theme.accent)
+                        ) { Text(if (updateChecking) "Checking..." else "Check for Updates", color = theme.background) }
+                        if (updateInfo?.isUpdateAvailable == true) {
+                            TextButton(onClick = {
+                                val url = updateInfo?.downloadUrl ?: updateInfo?.releaseUrl
+                                if (!url.isNullOrBlank()) {
+                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
+                                }
+                            }) { Text("Download Update", color = theme.accent) }
                         }
                     }
                 }

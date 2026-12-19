@@ -3,6 +3,7 @@ package com.termuxlite.app.ui
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -67,6 +68,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
@@ -76,6 +78,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
@@ -93,6 +96,7 @@ import com.termuxlite.app.terminal.TerminalTheme
 import com.termuxlite.app.viewmodel.AppDestination
 import com.termuxlite.app.viewmodel.ExtraKeySpec
 import com.termuxlite.app.viewmodel.TerminalViewModel
+import android.content.res.Configuration
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -118,8 +122,20 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
     val hapticsEnabled by viewModel.hapticsEnabled.collectAsState()
     val customFontPath by viewModel.customFontPath.collectAsState()
 
+    val splitModeEnabled by viewModel.splitModeEnabled.collectAsState()
+    val splitPrimarySessionId by viewModel.splitPrimarySessionId.collectAsState()
+    val secondarySessionId by viewModel.secondarySessionId.collectAsState()
+    val focusedSplitSessionId by viewModel.focusedSplitSessionId.collectAsState()
     val activeSession = sessions.getOrNull(activeIndex)
+    val primarySplitSession = sessions.firstOrNull { it.id == splitPrimarySessionId }
+    val secondarySession = sessions.firstOrNull { it.id == secondarySessionId }
     val revision by activeSession?.renderRevision?.collectAsState() ?: remember { mutableStateOf(0L) }
+    val primarySplitRevision by primarySplitSession?.renderRevision?.collectAsState() ?: remember { mutableStateOf(0L) }
+    val secondaryRevision by secondarySession?.renderRevision?.collectAsState() ?: remember { mutableStateOf(0L) }
+
+    LaunchedEffect(sessions, splitPrimarySessionId, secondarySessionId, focusedSplitSessionId, splitModeEnabled) {
+        viewModel.ensureSplitState()
+    }
 
     var searchVisible by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -166,7 +182,7 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
         }
     }
 
-    BackHandler(enabled = showOverflowMenu || showGitPanel || showClipboardSheet || showSnippets || searchVisible) {
+    BackHandler(enabled = showOverflowMenu || showGitPanel || showClipboardSheet || showSnippets || searchVisible || splitModeEnabled) {
         when {
             showOverflowMenu -> showOverflowMenu = false
             showGitPanel -> showGitPanel = false
@@ -178,6 +194,7 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
                 terminalViewRef?.clearSearch()
                 searchVisible = false
             }
+            splitModeEnabled -> viewModel.toggleSplitMode()
         }
     }
 
@@ -250,7 +267,7 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(theme.surface)
+                    .background(Color(0xFF111827))
                     .padding(horizontal = 6.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -348,13 +365,156 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
                     modifier = Modifier.weight(1f),
                     onSelect = { viewModel.selectSession(it) }
                 )
+            } else if (splitModeEnabled && primarySplitSession != null && secondarySession != null && primarySplitSession.id != secondarySession.id) {
+                val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+                // Keep focus indicator in sync with the actual active session/tab.
+                val activeId = activeSession?.id
+                val focusedId = when {
+                    focusedSplitSessionId == primarySplitSession.id || focusedSplitSessionId == secondarySession.id -> focusedSplitSessionId
+                    activeId == primarySplitSession.id || activeId == secondarySession.id -> activeId
+                    else -> primarySplitSession.id
+                }
+
+                val pane1Title by primarySplitSession.title.collectAsState()
+                val pane2Title by secondarySession.title.collectAsState()
+                val pane1Focused = primarySplitSession.id == focusedId
+                val pane2Focused = secondarySession.id == focusedId
+                var pane1ViewRef by remember { mutableStateOf<RealTerminalView?>(null) }
+                var pane2ViewRef by remember { mutableStateOf<RealTerminalView?>(null) }
+
+                fun focusPane(paneSession: TerminalSession, view: RealTerminalView?) {
+                    viewModel.setFocusedPane(paneSession.id)
+                    val target = view
+                    if (target != null) {
+                        terminalViewRef = target
+                        target.requestFocus()
+                        val imm = target.context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                        imm?.showSoftInput(target, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                    }
+                }
+
+                @Composable
+                fun PaneHeader(label: String, title: String, focused: Boolean, onClick: () -> Unit) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(22.dp)
+                            .background(if (focused) Color(0xFF1E293B) else Color(0xFF0F172A))
+                            .clickable { onClick() }
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .background(if (focused) Color(0xFF38BDF8) else Color(0xFF64748B), RoundedCornerShape(4.dp))
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "$label • ${title.ifBlank { "session" }}",
+                            color = if (focused) Color(0xFFE2E8F0) else Color(0xFF94A3B8),
+                            fontSize = 10.sp,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                @Composable
+                fun PaneTerminal(
+                    paneSession: TerminalSession,
+                    paneRevision: Long,
+                    isFocused: Boolean,
+                    onViewReady: (RealTerminalView) -> Unit,
+                    modifier: Modifier
+                ) {
+                    Box(
+                        modifier = modifier
+                            .clipToBounds()
+                            .background(theme.background)
+                    ) {
+                        AndroidView(
+                            factory = { ctx ->
+                                RealTerminalView(ctx).apply {
+                                    this.viewModel = viewModel
+                                    this.session = paneSession
+                                    this.terminalTheme = theme
+                                    this.fontSizeSp = fontSizeSp
+                                    this.onFontSizeChanged = { viewModel.setFontSize(it) }
+                                    this.onPaneTouched = {
+                                        viewModel.setFocusedPane(paneSession.id)
+                                        terminalViewRef = this
+                                        requestFocus()
+                                    }
+                                    onViewReady(this)
+                                    if (isFocused) terminalViewRef = this
+                                    attachSession(paneSession)
+                                    postInvalidate()
+                                }
+                            },
+                            update = { view ->
+                                onViewReady(view)
+                                if (isFocused) terminalViewRef = view
+                                view.viewModel = viewModel
+                                view.onPaneTouched = {
+                                    viewModel.setFocusedPane(paneSession.id)
+                                    terminalViewRef = view
+                                    view.requestFocus()
+                                }
+                                if (view.session !== paneSession) {
+                                    view.session = paneSession
+                                    view.postInvalidate()
+                                }
+                                // Also ensure grid/PTY is synced for split attachment.
+                                view.attachSession(paneSession)
+                                view.terminalTheme = theme
+                                if (view.fontSizeSp != fontSizeSp) view.fontSizeSp = fontSizeSp
+                                view.onFontSizeChanged = { viewModel.setFontSize(it) }
+                                if (isFocused && searchVisible) {
+                                    searchMatchLabel = view.setSearchQuery(searchQuery)
+                                } else {
+                                    view.clearSearch()
+                                    if (isFocused) searchMatchLabel = "0/0"
+                                }
+                                view.notifyRevisionChanged()
+                                paneRevision.let { /* recompose trigger */ }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+
+                if (isLandscape) {
+                    Row(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                        Column(modifier = Modifier.weight(1f).fillMaxSize().clipToBounds()) {
+                            PaneHeader("Pane 1", pane1Title, pane1Focused) { focusPane(primarySplitSession, pane1ViewRef) }
+                            PaneTerminal(primarySplitSession, primarySplitRevision, pane1Focused, onViewReady = { pane1ViewRef = it }, modifier = Modifier.fillMaxWidth().weight(1f))
+                        }
+                        Box(modifier = Modifier.width(2.dp).fillMaxSize().background(Color(0xFF334155)))
+                        Column(modifier = Modifier.weight(1f).fillMaxSize().clipToBounds()) {
+                            PaneHeader("Pane 2", pane2Title, pane2Focused) { focusPane(secondarySession, pane2ViewRef) }
+                            PaneTerminal(secondarySession, secondaryRevision, pane2Focused, onViewReady = { pane2ViewRef = it }, modifier = Modifier.fillMaxWidth().weight(1f))
+                        }
+                    }
+                } else {
+                    Column(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                        Column(modifier = Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
+                            PaneHeader("Pane 1", pane1Title, pane1Focused) { focusPane(primarySplitSession, pane1ViewRef) }
+                            PaneTerminal(primarySplitSession, primarySplitRevision, pane1Focused, onViewReady = { pane1ViewRef = it }, modifier = Modifier.fillMaxWidth().weight(1f))
+                        }
+                        Box(modifier = Modifier.fillMaxWidth().height(2.dp).background(Color(0xFF334155)))
+                        Column(modifier = Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
+                            PaneHeader("Pane 2", pane2Title, pane2Focused) { focusPane(secondarySession, pane2ViewRef) }
+                            PaneTerminal(secondarySession, secondaryRevision, pane2Focused, onViewReady = { pane2ViewRef = it }, modifier = Modifier.fillMaxWidth().weight(1f))
+                        }
+                    }
+                }
             } else {
                 // Real terminal viewport: direct keyboard input + cell-grid canvas renderer.
                 AndroidView(
                     factory = { ctx ->
                         RealTerminalView(ctx).apply {
                             this.viewModel = viewModel
-                            this.session = activeSession
+                            attachSession(activeSession)
                             this.terminalTheme = theme
                             this.fontSizeSp = fontSizeSp
                             this.onFontSizeChanged = { viewModel.setFontSize(it) }
@@ -364,13 +524,13 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
                                 (ctx.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager)
                                     ?.showSoftInput(this, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
                             }
-                            // Focus/keyboard is triggered after splash dismisses.
+                            postInvalidateOnAnimation()
                         }
                     },
                     update = { view ->
                         terminalViewRef = view
                         view.viewModel = viewModel
-                        if (view.session !== activeSession) view.session = activeSession
+                        view.attachSession(activeSession)
                         view.terminalTheme = theme
                         if (view.fontSizeSp != fontSizeSp) view.fontSizeSp = fontSizeSp
                         view.onFontSizeChanged = { viewModel.setFontSize(it) }
@@ -382,6 +542,7 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
                         }
                         // Redraw on terminal output revisions.
                         revision.let { view.notifyRevisionChanged() }
+                        view.postInvalidateOnAnimation()
                     },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -503,6 +664,14 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
                         onClick = { showOverflowMenu = false; showAllTerminals = true }
                     )
                     DropdownMenuItem(
+                        text = { Text(if (splitModeEnabled) "Exit Split" else "Split Screen", color = Color.White) },
+                        onClick = { showOverflowMenu = false; viewModel.toggleSplitMode() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("SSH Manager", color = Color.White) },
+                        onClick = { showOverflowMenu = false; viewModel.navigate(AppDestination.SSH_MANAGER) }
+                    )
+                    DropdownMenuItem(
                         text = { Text("Find", color = Color.White) },
                         onClick = { showOverflowMenu = false; searchVisible = true }
                     )
@@ -533,7 +702,12 @@ fun TerminalScreen(viewModel: TerminalViewModel, isSplashVisible: Boolean = fals
                     )
                     DropdownMenuItem(
                         text = { Text("Clear", color = Color.White) },
-                        onClick = { showOverflowMenu = false; activeSession?.clearScreen() }
+                        onClick = {
+                            showOverflowMenu = false
+                            activeSession?.clearScreen()
+                            terminalViewRef?.resetViewportToBottom()
+                            terminalViewRef?.postInvalidate()
+                        }
                     )
                     if (sessions.size > 1) {
                         DropdownMenuItem(

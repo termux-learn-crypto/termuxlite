@@ -59,6 +59,7 @@ import com.termuxlite.app.ui.CodeEditorScreen
 import com.termuxlite.app.ui.FileManagerScreen
 import com.termuxlite.app.ui.PackagesScreen
 import com.termuxlite.app.ui.SettingsScreen
+import com.termuxlite.app.ui.SshManagerScreen
 import com.termuxlite.app.ui.TerminalScreen
 import com.termuxlite.app.ui.ToolkitStoreScreen
 import com.termuxlite.app.viewmodel.AppDestination
@@ -155,7 +156,8 @@ class MainActivity : ComponentActivity() {
                             AppDestination.FILES,
                             AppDestination.SETTINGS,
                             AppDestination.ABOUT,
-                            AppDestination.PACKAGES -> viewModel.navigate(AppDestination.TERMINAL)
+                            AppDestination.PACKAGES,
+                            AppDestination.SSH_MANAGER -> viewModel.navigate(AppDestination.TERMINAL)
                             else -> Unit
                         }
                     }
@@ -180,6 +182,7 @@ class MainActivity : ComponentActivity() {
                         AppDestination.STORE -> ToolkitStoreScreen(viewModel)
                         AppDestination.BROWSER -> BrowserScreen(viewModel)
                         AppDestination.PACKAGES -> PackagesScreen(viewModel)
+                        AppDestination.SSH_MANAGER -> SshManagerScreen(viewModel)
                     }
                 }
 

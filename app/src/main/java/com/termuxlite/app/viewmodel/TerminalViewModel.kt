@@ -41,7 +41,8 @@ enum class AppDestination {
     EDITOR,
     STORE,
     BROWSER,
-    PACKAGES
+    PACKAGES,
+    SSH_MANAGER
 }
 
 data class ExtraKeySpec(
@@ -127,6 +128,18 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
 
     val sessions: StateFlow<List<TerminalSession>> = SessionManager.sessions
     val activeIndex: StateFlow<Int> = SessionManager.activeIndex
+
+    private val _splitModeEnabled = MutableStateFlow(false)
+    val splitModeEnabled: StateFlow<Boolean> = _splitModeEnabled.asStateFlow()
+
+    private val _splitPrimarySessionId = MutableStateFlow<String?>(null)
+    val splitPrimarySessionId: StateFlow<String?> = _splitPrimarySessionId.asStateFlow()
+
+    private val _secondarySessionId = MutableStateFlow<String?>(null)
+    val secondarySessionId: StateFlow<String?> = _secondarySessionId.asStateFlow()
+
+    private val _focusedSplitSessionId = MutableStateFlow<String?>(null)
+    val focusedSplitSessionId: StateFlow<String?> = _focusedSplitSessionId.asStateFlow()
     val bootstrapState: StateFlow<BootstrapState> = bootstrapManager.state
 
     private val _destination = MutableStateFlow(
@@ -302,6 +315,107 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun toggleSplitMode() {
+        if (_splitModeEnabled.value) {
+            _splitModeEnabled.value = false
+            _splitPrimarySessionId.value = null
+            _secondarySessionId.value = null
+            _focusedSplitSessionId.value = null
+            return
+        }
+        val before = sessions.value
+        val previousActiveIdx = activeIndex.value
+        val previousActiveId = before.getOrNull(previousActiveIdx)?.id
+
+        if (before.size < 2) {
+            createNewSession()
+        }
+        val updated = sessions.value
+        val primaryId = previousActiveId?.takeIf { id -> updated.any { it.id == id } }
+            ?: updated.getOrNull(activeIndex.value)?.id
+            ?: updated.firstOrNull()?.id
+        val secondaryId = updated.firstOrNull { it.id != primaryId }?.id
+
+        if (primaryId != null && secondaryId != null && primaryId != secondaryId) {
+            _splitPrimarySessionId.value = primaryId
+            _secondarySessionId.value = secondaryId
+            _focusedSplitSessionId.value = primaryId
+            val primaryIdx = updated.indexOfFirst { it.id == primaryId }
+            if (primaryIdx >= 0) SessionManager.selectSession(primaryIdx)
+            _splitModeEnabled.value = true
+        } else {
+            _splitModeEnabled.value = false
+            _splitPrimarySessionId.value = null
+            _secondarySessionId.value = null
+            _focusedSplitSessionId.value = null
+        }
+    }
+
+    fun setFocusedPane(sessionId: String) {
+        val idx = sessions.value.indexOfFirst { it.id == sessionId }
+        if (idx >= 0) {
+            SessionManager.selectSession(idx)
+        }
+        if (_splitModeEnabled.value) {
+            val isKnown = sessionId == _splitPrimarySessionId.value || sessionId == _secondarySessionId.value
+            if (isKnown) {
+                _focusedSplitSessionId.value = sessionId
+            } else if (idx >= 0) {
+                // Keep focus state consistent if caller passed a valid session.
+                _focusedSplitSessionId.value = sessionId
+            }
+        }
+        ensureSplitState()
+    }
+
+    fun ensureSplitState() {
+        if (!_splitModeEnabled.value) return
+        val list = sessions.value
+        if (list.size <= 1) {
+            _splitModeEnabled.value = false
+            _splitPrimarySessionId.value = null
+            _secondarySessionId.value = null
+            _focusedSplitSessionId.value = null
+            return
+        }
+
+        var primaryId = _splitPrimarySessionId.value
+        var secondaryId = _secondarySessionId.value
+        val activeId = list.getOrNull(activeIndex.value)?.id
+
+        if (primaryId == null || list.none { it.id == primaryId }) {
+            primaryId = activeId ?: list.firstOrNull()?.id
+        }
+        if (secondaryId == null || list.none { it.id == secondaryId } || secondaryId == primaryId) {
+            secondaryId = list.firstOrNull { it.id != primaryId }?.id
+        }
+
+        if (primaryId == null || secondaryId == null || primaryId == secondaryId) {
+            _splitModeEnabled.value = false
+            _splitPrimarySessionId.value = null
+            _secondarySessionId.value = null
+            _focusedSplitSessionId.value = null
+            return
+        }
+
+        _splitPrimarySessionId.value = primaryId
+        _secondarySessionId.value = secondaryId
+
+        val focused = _focusedSplitSessionId.value
+        if (focused != primaryId && focused != secondaryId) {
+            _focusedSplitSessionId.value = activeId?.takeIf { it == primaryId || it == secondaryId } ?: primaryId
+        }
+
+        // Keep SessionManager active index aligned with focused pane (controls keyboard/extra keys).
+        val focusId = _focusedSplitSessionId.value
+        if (focusId != null) {
+            val focusIdx = list.indexOfFirst { it.id == focusId }
+            if (focusIdx >= 0 && focusIdx != activeIndex.value) {
+                SessionManager.selectSession(focusIdx)
+            }
+        }
+    }
+
     fun createNewSession() {
         ensureTerminalServiceRunning()
         SessionManager.createNewSession(getApplication())
@@ -333,6 +447,12 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
 
     fun selectSession(index: Int) {
         SessionManager.selectSession(index)
+        if (_splitModeEnabled.value) {
+            val id = sessions.value.getOrNull(index)?.id
+            if (id != null && (id == _splitPrimarySessionId.value || id == _secondarySessionId.value)) {
+                _focusedSplitSessionId.value = id
+            }
+        }
     }
 
     fun renameSession(index: Int, name: String) {

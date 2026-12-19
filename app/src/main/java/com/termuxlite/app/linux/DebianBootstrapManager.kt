@@ -18,6 +18,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.MessageDigest
 
 enum class BootstrapStage {
@@ -83,6 +84,100 @@ class DebianBootstrapManager(
         private fun defaultStatus(distro: DistroType): String = when (distro) {
             DistroType.DEBIAN_BOOKWORM -> "Ready to initialize Debian 12 (Bookworm) ARM64 userspace."
             DistroType.KALI_ROLLING -> "Ready to initialize Kali Linux (Rootless NetHunter ARM64) userspace."
+        }
+
+        fun resolveSafeTarget(rootDir: File, entryName: String): File {
+            val cleanName = entryName.removePrefix("./").trimStart('/')
+            val rootPath = rootDir.toPath().toAbsolutePath().normalize()
+            val targetPath = rootPath.resolve(cleanName).normalize()
+            if (!targetPath.startsWith(rootPath)) {
+                throw SecurityException("Blocked Zip-Slip path traversal entry: $entryName")
+            }
+            return targetPath.toFile()
+        }
+
+        internal fun isInsideCanonicalRoot(path: File, canonicalRoot: File): Boolean {
+            val rootPath = canonicalRoot.path
+            val p = path.path
+            return p == rootPath || p.startsWith(rootPath + File.separator)
+        }
+
+        internal fun ensurePathInsideRoot(path: File, canonicalRoot: File, entryName: String) {
+            val canonical = path.canonicalFile
+            if (!isInsideCanonicalRoot(canonical, canonicalRoot)) {
+                throw SecurityException("Blocked tar entry escaping rootfs: $entryName -> ${canonical.path}")
+            }
+        }
+
+        internal fun ensureParentSafe(target: File, canonicalRoot: File, entryName: String) {
+            val rootPath = canonicalRoot.path
+            var current: File? = target.parentFile
+            while (current != null) {
+                val currentPath = current.path
+                if (currentPath == rootPath) break
+                if (!currentPath.startsWith(rootPath + File.separator) && currentPath != rootPath) {
+                    throw SecurityException("Blocked tar entry with parent outside rootfs: $entryName")
+                }
+                if (Files.exists(current.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    if (Files.isSymbolicLink(current.toPath())) {
+                        val resolved = current.canonicalFile
+                        if (!isInsideCanonicalRoot(resolved, canonicalRoot)) {
+                            throw SecurityException("Blocked tar entry through symlinked parent outside rootfs: $entryName")
+                        }
+                    }
+                    val canonicalCurrent = current.canonicalFile
+                    if (!isInsideCanonicalRoot(canonicalCurrent, canonicalRoot)) {
+                        throw SecurityException("Blocked tar entry through parent outside rootfs: $entryName")
+                    }
+                }
+                current = current.parentFile
+            }
+            val canonicalParent = (target.parentFile ?: canonicalRoot).canonicalFile
+            if (!isInsideCanonicalRoot(canonicalParent, canonicalRoot)) {
+                throw SecurityException("Blocked tar entry with canonical parent outside rootfs: $entryName")
+            }
+        }
+
+        internal fun normalizeTarEntryName(entryName: String): String {
+            var cleanName = entryName.removePrefix("./").trimStart('/')
+            if (cleanName.startsWith("kali-arm64/")) {
+                cleanName = cleanName.removePrefix("kali-arm64/").trimStart('/')
+            }
+            return cleanName
+        }
+
+        internal fun resolveHardlinkTarget(rootfsDir: File, canonicalRoot: File, entryLinkName: String): File {
+            val target = resolveSafeTarget(rootfsDir, normalizeTarEntryName(entryLinkName))
+            ensureParentSafe(target, canonicalRoot, entryLinkName)
+            ensurePathInsideRoot(target, canonicalRoot, entryLinkName)
+            return target
+        }
+
+        internal fun isSafeRelativeSymlink(linkTarget: String, targetFile: File, canonicalRoot: File): Boolean {
+            return runCatching {
+                val parent = targetFile.parentFile ?: return@runCatching false
+                val resolved = parent.toPath().resolve(linkTarget).normalize().toFile().canonicalFile
+                isInsideCanonicalRoot(resolved, canonicalRoot)
+            }.getOrDefault(false)
+        }
+
+        internal fun validateTarSymlinkTarget(linkTarget: String, targetFile: File, canonicalRoot: File, entryName: String) {
+            if (linkTarget.startsWith("/")) return
+            if (!isSafeRelativeSymlink(linkTarget, targetFile, canonicalRoot)) {
+                throw SecurityException("Blocked tar symlink escaping rootfs: $entryName -> $linkTarget")
+            }
+        }
+
+        internal fun parseExpectedSha256(shaSumsContent: String, targetFilename: String): String? {
+            shaSumsContent.lineSequence().forEach { line ->
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size >= 2 && (parts[1] == targetFilename || parts[1].endsWith("/$targetFilename"))) {
+                    if (parts[0].matches(Regex("[0-9a-fA-F]{64}"))) {
+                        return parts[0]
+                    }
+                }
+            }
+            return null
         }
     }
 
@@ -271,17 +366,6 @@ class DebianBootstrapManager(
         return conn.inputStream.bufferedReader().use { it.readText() }
     }
 
-    fun parseExpectedSha256(shaSumsContent: String, targetFilename: String): String? {
-        shaSumsContent.lineSequence().forEach { line ->
-            val parts = line.trim().split(Regex("\\s+"))
-            if (parts.size >= 2 && (parts[1] == targetFilename || parts[1].endsWith("/$targetFilename"))) {
-                if (parts[0].matches(Regex("[0-9a-fA-F]{64}"))) {
-                    return parts[0]
-                }
-            }
-        }
-        return null
-    }
 
     private fun downloadWithResume(urlStr: String, destFile: File, distro: DistroType) {
         val existingBytes = if (destFile.exists()) destFile.length() else 0L
@@ -343,29 +427,13 @@ class DebianBootstrapManager(
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    fun resolveSafeTarget(rootDir: File, entryName: String): File {
-        val cleanName = entryName.removePrefix("./").trimStart('/')
-        val rootPath = rootDir.toPath().toAbsolutePath().normalize()
-        val targetPath = rootPath.resolve(cleanName).normalize()
-        if (!targetPath.startsWith(rootPath)) {
-            throw SecurityException("Blocked Zip-Slip path traversal entry: $entryName")
-        }
-        return targetPath.toFile()
-    }
 
-    private fun normalizeTarEntryName(entryName: String): String {
-        var cleanName = entryName.removePrefix("./").trimStart('/')
-        // Some archives may include a top-level kali-arm64/ prefix in link targets.
-        if (cleanName.startsWith("kali-arm64/")) {
-            cleanName = cleanName.removePrefix("kali-arm64/").trimStart('/')
-        }
-        return cleanName
-    }
 
     private fun extractTarXzSafely(archiveFile: File, destDir: File) {
         val totalArchiveBytes = archiveFile.length().coerceAtLeast(1L)
         var entriesExtracted = 0
         val deferredHardLinks = mutableListOf<Pair<File, File>>()
+        val canonicalRoot = destDir.canonicalFile
 
         FileInputStream(archiveFile).use { fis ->
             BufferedInputStream(fis).use { bis ->
@@ -374,25 +442,38 @@ class DebianBootstrapManager(
                         var entry: TarArchiveEntry? = tais.nextEntry
                         val buf = ByteArray(16_384)
                         while (entry != null) {
-                            val target = resolveSafeTarget(destDir, normalizeTarEntryName(entry.name))
+                            val entryName = normalizeTarEntryName(entry.name)
+                            val target = resolveSafeTarget(destDir, entryName)
                             if (entry.isDirectory) {
+                                ensureParentSafe(target, canonicalRoot, entryName)
+                                ensurePathInsideRoot(target.parentFile ?: canonicalRoot, canonicalRoot, entryName)
                                 target.mkdirs()
+                                ensurePathInsideRoot(target, canonicalRoot, entryName)
                             } else if (entry.isSymbolicLink) {
+                                ensureParentSafe(target, canonicalRoot, entryName)
+                                val linkTarget = entry.linkName
+                                validateTarSymlinkTarget(linkTarget, target, canonicalRoot, entryName)
+                                // Absolute symlinks are kept for PRoot (/ maps to rootfs in PRoot).
+                                // We never follow them on host when writing subsequent entries.
                                 target.parentFile?.mkdirs()
+                                ensureParentSafe(target, canonicalRoot, entryName)
                                 try {
                                     Files.deleteIfExists(target.toPath())
                                 } catch (_: Exception) {
                                 }
                                 try {
-                                    Os.symlink(entry.linkName, target.absolutePath)
+                                    Os.symlink(linkTarget, target.absolutePath)
                                 } catch (_: Exception) {
                                 }
                             } else if (entry.isLink) {
                                 // GNU tar hardlink: defer until regular file targets are extracted.
-                                val linkTarget = resolveSafeTarget(destDir, normalizeTarEntryName(entry.linkName))
+                                ensureParentSafe(target, canonicalRoot, entryName)
+                                val linkTarget = resolveHardlinkTarget(destDir, canonicalRoot, entry.linkName)
                                 deferredHardLinks += target to linkTarget
                             } else if (entry.isFile) {
+                                ensureParentSafe(target, canonicalRoot, entryName)
                                 target.parentFile?.mkdirs()
+                                ensureParentSafe(target, canonicalRoot, entryName)
                                 try {
                                     Files.deleteIfExists(target.toPath())
                                 } catch (_: Exception) {
@@ -404,6 +485,7 @@ class DebianBootstrapManager(
                                         fos.write(buf, 0, n)
                                     }
                                 }
+                                ensurePathInsideRoot(target, canonicalRoot, entryName)
                                 try {
                                     Os.chmod(target.absolutePath, entry.mode and 0x1FF)
                                 } catch (_: Exception) {
@@ -427,7 +509,11 @@ class DebianBootstrapManager(
 
         // Materialize deferred hardlinks after all regular files exist.
         for ((outFile, targetFile) in deferredHardLinks) {
+            ensureParentSafe(outFile, canonicalRoot, outFile.name)
+            ensurePathInsideRoot(outFile.parentFile ?: canonicalRoot, canonicalRoot, outFile.name)
+            ensurePathInsideRoot(targetFile, canonicalRoot, targetFile.name)
             outFile.parentFile?.mkdirs()
+            ensureParentSafe(outFile, canonicalRoot, outFile.name)
             try {
                 Files.deleteIfExists(outFile.toPath())
             } catch (_: Exception) {
@@ -443,6 +529,7 @@ class DebianBootstrapManager(
                 }.getOrDefault(false)
                 if (!symlinked && targetFile.exists() && targetFile.isFile) {
                     runCatching {
+                        ensureParentSafe(outFile, canonicalRoot, outFile.name)
                         targetFile.copyTo(outFile, overwrite = true)
                         try {
                             Os.chmod(outFile.absolutePath, (Os.stat(targetFile.absolutePath).st_mode and 0x1FF))
