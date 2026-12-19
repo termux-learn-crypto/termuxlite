@@ -94,11 +94,76 @@ class StorageManager(private val context: Context) {
         val ext = rawName.substringAfterLast('.', "").lowercase()
         require(ext in setOf("ttf", "otf")) { "Please pick a .ttf or .otf font file" }
         if (!fontsDir.exists()) fontsDir.mkdirs()
+
+        val declaredSize = context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (idx >= 0 && !cursor.isNull(idx)) cursor.getLong(idx) else null
+            } else null
+        }
+        if (declaredSize != null && declaredSize > MAX_FONT_IMPORT_BYTES) {
+            throw IOException("Font file is too large (${declaredSize / 1024 / 1024} MB). Max allowed is ${MAX_FONT_IMPORT_BYTES / 1024 / 1024} MB.")
+        }
+
         val dest = File(fontsDir, "custom-font.$ext")
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(dest).use { output -> input.copyTo(output) }
-        } ?: error("Unable to open selected font")
+        val temp = File(fontsDir, ".custom-font-import.tmp")
+        var total = 0L
+        val header = ByteArray(4)
+        var headerRead = 0
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(temp).use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        if (headerRead < 4) {
+                            val toCopy = minOf(4 - headerRead, n)
+                            System.arraycopy(buf, 0, header, headerRead, toCopy)
+                            headerRead += toCopy
+                        }
+                        total += n.toLong()
+                        if (total > MAX_FONT_IMPORT_BYTES) {
+                            throw IOException("Font file exceeds max allowed size (${MAX_FONT_IMPORT_BYTES / 1024 / 1024} MB).")
+                        }
+                        output.write(buf, 0, n)
+                    }
+                    output.flush()
+                }
+            } ?: error("Unable to open selected font")
+
+            if (total <= 0L) throw IOException("Selected font file is empty")
+            if (headerRead < 4 || !isSupportedFontHeader(header)) {
+                throw IOException("Invalid font file content (expected TTF/OTF)")
+            }
+
+            // Remove previous custom font variants to avoid stale duplicate.
+            fontsDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith("custom-font.") && f.name != dest.name) {
+                    runCatching { f.delete() }
+                }
+            }
+            if (dest.exists()) runCatching { dest.delete() }
+            if (!temp.renameTo(dest)) {
+                temp.copyTo(dest, overwrite = true)
+                runCatching { temp.delete() }
+            }
+        } catch (e: Exception) {
+            runCatching { if (temp.exists()) temp.delete() }
+            throw e
+        }
         dest
+    }
+
+    private fun isSupportedFontHeader(header: ByteArray): Boolean {
+        if (header.size < 4) return false
+        // TTF: 0x00010000 or "true" or "typ1"
+        val isTtf = (header[0] == 0x00.toByte() && header[1] == 0x01.toByte() && header[2] == 0x00.toByte() && header[3] == 0x00.toByte()) ||
+            (header[0] == 't'.code.toByte() && header[1] == 'r'.code.toByte() && header[2] == 'u'.code.toByte() && header[3] == 'e'.code.toByte()) ||
+            (header[0] == 't'.code.toByte() && header[1] == 'y'.code.toByte() && header[2] == 'p'.code.toByte() && header[3] == '1'.code.toByte())
+        // OTF/CFF: "OTTO"
+        val isOtf = header[0] == 'O'.code.toByte() && header[1] == 'T'.code.toByte() && header[2] == 'T'.code.toByte() && header[3] == 'O'.code.toByte()
+        return isTtf || isOtf
     }
 
     // ---- Projects ---------------------------------------------------------
@@ -125,7 +190,7 @@ class StorageManager(private val context: Context) {
             ProjectTemplate.FASTAPI -> mapOf(
                 "main.py" to FASTAPI_APP,
                 "requirements.txt" to "fastapi\nuvicorn\n",
-                "README.md" to "# $name\n\nRun: `uvicorn main:app --host 0.0.0.0 --port 8000`\n"
+                "README.md" to "# $name\n\nRun: `uvicorn main:app --host 127.0.0.1 --port 8000`\n\nFor explicit LAN access (trusted networks only): `uvicorn main:app --host 0.0.0.0 --port 8000`\n"
             )
             ProjectTemplate.NODE -> mapOf(
                 "package.json" to NODE_PACKAGE.replace("\$NAME", name),
@@ -267,7 +332,9 @@ class StorageManager(private val context: Context) {
         val seenEntries = mutableSetOf<String>()
         var entryCount = 0
         var totalBytesRead = 0L
+        val createdPaths = mutableListOf<Path>() // best-effort cleanup on failure
 
+        try {
         ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
             var entry: ZipEntry? = zis.nextEntry
             while (entry != null) {
@@ -362,6 +429,7 @@ class StorageManager(private val context: Context) {
                             Files.move(tempPath, targetPath, StandardCopyOption.REPLACE_EXISTING)
                         }
                         moved = true
+                        createdPaths.add(targetPath)
                     } finally {
                         if (!moved) {
                             runCatching { Files.deleteIfExists(tempPath) }
@@ -369,12 +437,28 @@ class StorageManager(private val context: Context) {
                     }
                 } else {
                     // Validate/create directory entry path segment-by-segment.
-                    ensureSafeDirectory(rootPath, targetPath)
+                    val dir = ensureSafeDirectory(rootPath, targetPath)
+                    if (dir != rootPath) createdPaths.add(dir)
                 }
 
                 zis.closeEntry()
                 entry = zis.nextEntry
             }
+        }
+        } catch (e: Exception) {
+            // Best-effort cleanup of partially extracted files/dirs (temp files already cleaned above).
+            // Directories may remain if non-empty; we only remove files and empty dirs we created.
+            for (p in createdPaths.asReversed()) {
+                runCatching {
+                    if (Files.exists(p, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
+                        Files.deleteIfExists(p)
+                    } else {
+                        // delete only if empty
+                        runCatching { Files.deleteIfExists(p) }
+                    }
+                }
+            }
+            throw e
         }
     }
 
@@ -386,6 +470,7 @@ class StorageManager(private val context: Context) {
         internal const val MAX_COMPRESSION_RATIO: Long = 100L
         internal const val MAX_COMPRESSION_RATIO_MIN_BYTES: Long = 1L * 1024L * 1024L
         internal const val MAX_IMPORT_FILE_BYTES: Long = 100L * 1024L * 1024L
+        internal const val MAX_FONT_IMPORT_BYTES: Long = 20L * 1024L * 1024L
 
         private val PYTHON_MAIN = """
             #!/usr/bin/env python3
@@ -400,6 +485,7 @@ class StorageManager(private val context: Context) {
         """.trimIndent()
 
         private val FLASK_APP = """
+            import os
             from flask import Flask, render_template
 
             app = Flask(__name__)
@@ -411,7 +497,14 @@ class StorageManager(private val context: Context) {
 
 
             if __name__ == "__main__":
-                app.run(host="0.0.0.0", port=5000, debug=True)
+                # Default to localhost for safety. Set FLASK_ALLOW_LAN=1 to bind LAN explicitly.
+                # Debug is intentionally always off (never expose debugger, especially on LAN).
+                allow_lan = os.environ.get("FLASK_ALLOW_LAN") == "1"
+                host = "0.0.0.0" if allow_lan else "127.0.0.1"
+                port = int(os.environ.get("PORT", "5000"))
+                if not (1 <= port <= 65535):
+                    raise ValueError("PORT must be between 1 and 65535")
+                app.run(host=host, port=port, debug=False)
         """.trimIndent()
 
         private val FLASK_INDEX = """
@@ -464,14 +557,24 @@ class StorageManager(private val context: Context) {
         private val NODE_INDEX = """
             const http = require("http");
 
-            const port = process.env.PORT || 3000;
+            const rawPort = process.env.PORT || "3000";
+            const port = Number.parseInt(rawPort, 10);
+            if (!Number.isInteger(port) || port < 1 || port > 65535) {
+              throw new Error("PORT must be an integer between 1 and 65535");
+            }
+
+            // Default to localhost for safety. Set ALLOW_LAN=1 to bind LAN explicitly.
+            const allowLan = process.env.ALLOW_LAN === "1";
+            const host = allowLan ? "0.0.0.0" : "127.0.0.1";
+
             const server = http.createServer((req, res) => {
               res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
               res.end("Hello from Node.js on TermuxLite!\n");
             });
 
-            server.listen(port, "0.0.0.0", () => {
-              console.log(`Server listening on http://127.0.0.1:${'$'}{port}`);
+            server.listen(port, host, () => {
+              const shownHost = host === "0.0.0.0" ? "0.0.0.0" : "127.0.0.1";
+              console.log(`Server listening on http://${'$'}{shownHost}:${'$'}{port}`);
             });
         """.trimIndent()
 

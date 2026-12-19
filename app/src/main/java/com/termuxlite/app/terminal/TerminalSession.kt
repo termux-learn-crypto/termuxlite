@@ -1,3 +1,4 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 package com.termuxlite.app.terminal
 
 import com.termuxlite.app.linux.LinuxEnvironmentManager
@@ -58,6 +59,8 @@ class TerminalSession(
     private var lastRows: Int = 28
     private var lastCols: Int = 80
     @Volatile var onRestartRequested: (() -> Unit)? = null
+    // Single serialized producer lock to preserve strict PTY input ordering.
+    private val writeMutex = kotlinx.coroutines.sync.Mutex()
 
     fun rename(newTitle: String) {
         if (newTitle.isNotBlank()) {
@@ -190,30 +193,28 @@ class TerminalSession(
 
     private fun enqueueWrite(bytes: ByteArray) {
         if (bytes.isEmpty()) return
-        // Fast path for small interactive writes.
-        val result = writeChannel.trySend(bytes)
-        if (result.isSuccess) return
-        if (result.isClosed) return
-
-        // Large/manual paste or backpressure: chunk and suspend on IO dispatcher (never main thread).
-        val scope = lastScope
-        if (scope == null) {
-            // Best-effort fallback: drop only if no scope exists (session not started).
-            return
-        }
+        val scope = lastScope ?: return
+        // Serialize all producers to preserve strict input order
+        // (prevents large-paste chunks interleaving with keyboard input).
         scope.launch(Dispatchers.IO) {
-            var offset = 0
-            val chunkSize = 4096
-            while (offset < bytes.size && _isRunning.value && !writeChannel.isClosedForSend) {
-                val end = minOf(offset + chunkSize, bytes.size)
-                val chunk = bytes.copyOfRange(offset, end)
-                try {
-                    writeChannel.send(chunk)
-                    offset = end
-                } catch (_: Exception) {
-                    // Session closed mid-write; stop cleanly.
-                    break
+            writeMutex.lock()
+            try {
+                if (!_isRunning.value || writeChannel.isClosedForSend) return@launch
+                var offset = 0
+                val chunkSize = 4096
+                while (offset < bytes.size && _isRunning.value && !writeChannel.isClosedForSend) {
+                    val end = minOf(offset + chunkSize, bytes.size)
+                    val chunk = bytes.copyOfRange(offset, end)
+                    try {
+                        writeChannel.send(chunk) // bounded channel => backpressure, no unbounded memory
+                        offset = end
+                    } catch (_: Exception) {
+                        // Session closed/restarted mid-write; stop cleanly.
+                        break
+                    }
                 }
+            } finally {
+                writeMutex.unlock()
             }
         }
     }

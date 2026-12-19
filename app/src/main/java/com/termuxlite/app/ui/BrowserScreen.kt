@@ -60,8 +60,25 @@ fun BrowserScreen(viewModel: TerminalViewModel) {
     var desktopMode by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
+    fun isAllowedBrowserUrl(uri: android.net.Uri?): Boolean {
+        val scheme = (uri?.scheme ?: "").lowercase()
+        return scheme == "http" || scheme == "https"
+    }
+
+    fun normalizeBrowserUrl(input: String): String? {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) return null
+        val candidate = when {
+            trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            "://" in trimmed -> trimmed // keep explicit scheme so it can be rejected safely
+            else -> "http://$trimmed"
+        }
+        val uri = runCatching { android.net.Uri.parse(candidate) }.getOrNull() ?: return null
+        return if (isAllowedBrowserUrl(uri)) uri.toString() else null
+    }
+
     fun load(url: String) {
-        val normalized = if (url.startsWith("http://") || url.startsWith("https://")) url else "http://$url"
+        val normalized = normalizeBrowserUrl(url) ?: return
         urlText = normalized
         viewModel.setBrowserUrl(normalized)
         webView?.loadUrl(normalized)
@@ -133,7 +150,8 @@ fun BrowserScreen(viewModel: TerminalViewModel) {
             }
             IconButton(onClick = {
                 runCatching {
-                    context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(urlText)))
+                    val safe = normalizeBrowserUrl(urlText) ?: return@runCatching
+                    context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(safe)))
                 }
             }) {
                 Icon(Icons.Default.OpenInBrowser, contentDescription = "External browser", tint = theme.foreground)
@@ -163,7 +181,20 @@ fun BrowserScreen(viewModel: TerminalViewModel) {
                     settings.useWideViewPort = true
                     settings.builtInZoomControls = true
                     settings.displayZoomControls = false
+                    // Harden WebView: no local file/content access, no JS interfaces.
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    @Suppress("DEPRECATION")
+                    settings.allowFileAccessFromFileURLs = false
+                    @Suppress("DEPRECATION")
+                    settings.allowUniversalAccessFromFileURLs = false
+                    settings.javaScriptCanOpenWindowsAutomatically = false
                     webViewClient = object : WebViewClient() {
+                        private fun isAllowedScheme(url: android.net.Uri?): Boolean {
+                            val scheme = (url?.scheme ?: "").lowercase()
+                            return scheme == "http" || scheme == "https"
+                        }
+
                         private fun isBlockedBridgeUrl(url: android.net.Uri?): Boolean {
                             if (url == null) return false
                             val scheme = (url.scheme ?: "").lowercase()
@@ -174,21 +205,41 @@ fun BrowserScreen(viewModel: TerminalViewModel) {
                             return local && port == 8765
                         }
 
+                        private fun shouldBlockNavigation(url: android.net.Uri?): Boolean {
+                            if (url == null) return true
+                            if (!isAllowedScheme(url)) return true // reject javascript:, file:, content:, data:, intent:, etc.
+                            if (isBlockedBridgeUrl(url)) return true
+                            return false
+                        }
+
                         override fun shouldOverrideUrlLoading(view: WebView?, request: android.webkit.WebResourceRequest?): Boolean {
-                            return isBlockedBridgeUrl(request?.url)
+                            return shouldBlockNavigation(request?.url)
                         }
 
                         @Deprecated("Deprecated in Java")
                         override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                            return isBlockedBridgeUrl(url?.let { android.net.Uri.parse(it) })
+                            return shouldBlockNavigation(url?.let { android.net.Uri.parse(it) })
                         }
 
                         override fun shouldInterceptRequest(
                             view: WebView?,
                             request: android.webkit.WebResourceRequest?
                         ): android.webkit.WebResourceResponse? {
-                            if (isBlockedBridgeUrl(request?.url)) {
+                            val url = request?.url
+                            if (isBlockedBridgeUrl(url)) {
                                 val body = "Forbidden".toByteArray(Charsets.UTF_8)
+                                return android.webkit.WebResourceResponse(
+                                    "text/plain",
+                                    "utf-8",
+                                    403,
+                                    "Forbidden",
+                                    mapOf("Cache-Control" to "no-store"),
+                                    java.io.ByteArrayInputStream(body)
+                                )
+                            }
+                            // Block unsafe-scheme subresource requests (e.g. file/content/javascript/data).
+                            if (url != null && !isAllowedScheme(url)) {
+                                val body = ByteArray(0)
                                 return android.webkit.WebResourceResponse(
                                     "text/plain",
                                     "utf-8",
